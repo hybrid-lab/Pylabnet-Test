@@ -1655,7 +1655,10 @@ class ImageGrid(Dataset):
     The script sends images by panel name: set_image(name, image, row=...). An image
     under a new name adds a panel at the right end of its row. Each panel has a
     histogram next to it: drag its handles to change the color scale. A dragged scale
-    stays for later images until you press that panel's Autoscale button.
+    stays for later images until you press that panel's Autoscale button. With
+    set_image(..., autoscale_once=True) a panel takes its scale from its first image only
+    and keeps it, so later images compare at the same scale; its Autoscale button then
+    sets the scale again from the image shown, and keeps that.
 
     Panels with the same `link` (e.g. images from one camera) zoom and pan together.
 
@@ -1738,7 +1741,7 @@ class ImageGrid(Dataset):
         self._setting_levels = False
 
     def set_image(self, name, image, title=None, scale='minmax', percentiles=(1, 99), gradient='viridis',
-                  row=0, link=None, col=None, rowspan=1, axes=None, width=1, height=None):
+                  row=0, link=None, col=None, rowspan=1, axes=None, width=1, height=None, autoscale_once=False):
         """Show an image in panel `name` (made on first use). Safe to call from the
         experiment thread: drawing happens on the next GUI update.
 
@@ -1764,6 +1767,10 @@ class ImageGrid(Dataset):
         :param axes: dict(x=(label, values), y=(label, values)): show the image as a map
             with labelled axes, pixel i at values[i]; y grows upwards. Fixed when the
             panel is made; the tick values are updated with each image.
+        :param autoscale_once: (bool) set the color scale (by `scale`) from the panel's
+            first image only and keep it for later images, so they compare at one scale;
+            the panel's Autoscale button sets it again from the image shown, and keeps
+            that. False (default): from every image, until the histogram is dragged.
         """
         if scale not in ('minmax', 'percentile', 'symmetric'):
             raise ValueError(f'Unknown scale {scale}')
@@ -1772,7 +1779,8 @@ class ImageGrid(Dataset):
             self.options[name] = dict(title=title or name, scale=scale, percentiles=tuple(percentiles),
                                       gradient=gradient, row=int(row), link=link,
                                       col=None if col is None else int(col), rowspan=int(rowspan), axes=axes,
-                                      width=int(width), height=None if height is None else int(height))
+                                      width=int(width), height=None if height is None else int(height),
+                                      autoscale_once=bool(autoscale_once))
             if name not in self._pending:
                 self._pending.append(name)
 
@@ -2057,7 +2065,9 @@ class ImageGrid(Dataset):
 
         # Controls below the images, one group per panel: Autoscale and the colormap menu
         button = QtWidgets.QPushButton(f'Autoscale {name}')
-        button.setToolTip('Set the color scale from the image again, and keep doing so for new images')
+        button.setToolTip('Set the color scale from the image shown and keep it for new images'
+                          if options.get('autoscale_once') else
+                          'Set the color scale from the image again, and keep doing so for new images')
         button.clicked.connect(lambda: self._autoscale(name))
         cmap_box = QtWidgets.QComboBox()
         cmap_box.setToolTip(f'Colormap of {name}')
@@ -2100,9 +2110,10 @@ class ImageGrid(Dataset):
 
     def _autoscale(self, name):
         panel = self.panels[name]
-        panel['auto'] = True
         with self._lock:
             image, options = self.images.get(name), self.options.get(name)
+        # A panel that scales once keeps the new scale; the others scale every image again
+        panel['auto'] = not (options or {}).get('autoscale_once', False)
         if image is not None:
             self._set_levels(panel, self._levels(image, options))
 
@@ -2126,6 +2137,9 @@ class ImageGrid(Dataset):
             panel['item'].setImage(image.T, autoLevels=False)
             if panel['auto']:
                 self._set_levels(panel, self._levels(image, options))
+                # Scale-once panels keep the scale of their first image
+                if options.get('autoscale_once'):
+                    panel['auto'] = False
             if panel['plot'] is not None and options.get('axes'):
                 self._set_map_ticks(panel['plot'], options['axes'])
             if panel['first']:
