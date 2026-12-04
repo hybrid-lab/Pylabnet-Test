@@ -8,9 +8,69 @@ from collections import defaultdict
 from copy import deepcopy
 from math import exp, hypot, isfinite, log10
 from numbers import Integral
+import threading
+import time
 
 from . import OPX1000Config as opx_cfg
 
+# QM job states after which the job will never run again.
+_FINISHED_JOB_STATES = ("Done", "Canceled", "Error")
+
+
+class ModuleBusyError(RuntimeError):
+    """An OPX1000 module needed by this job is in use by another session."""
+
+
+class ModuleLock:
+    """Records which driver session holds which OPX1000 modules.
+
+    A module is (controller, slot). The OPX1000 server shares one ModuleLock
+    across every client session, so two people can run jobs at the same time
+    on different modules but never on the same one. A session holds its
+    modules while its QM is open; once its job has finished, another session
+    asking for those modules makes it hand them back (its results are kept).
+    """
+
+    def __init__(self):
+        self._lock = threading.RLock()
+        self._holders = {}  # module -> (driver, owner label, claim time)
+
+    def claim(self, driver, modules):
+        """Give driver every module in `modules`, or none of them."""
+        with self._lock:
+            busy = {m: self._holders[m] for m in modules
+                    if m in self._holders and self._holders[m][0] is not driver}
+            for holder in {held[0] for held in busy.values()}:
+                if holder._release_if_finished():
+                    busy = {m: held for m, held in busy.items() if held[0] is not holder}
+            if busy:
+                raise ModuleBusyError(
+                    "OPX1000 module(s) in use by another session: {}. This job needs {}. "
+                    "Try again when that job finishes, or use other modules.".format(
+                        "; ".join(
+                            "{} slot {} held by {} since {}".format(
+                                m[0], m[1], held[1], time.strftime("%H:%M:%S", time.localtime(held[2])))
+                            for m, held in sorted(busy.items())
+                        ),
+                        ", ".join("{} slot {}".format(*m) for m in sorted(modules)),
+                    )
+                )
+            now = time.time()
+            for module in modules:
+                if module not in self._holders:
+                    self._holders[module] = (driver, driver.owner, now)
+
+    def release(self, driver, keep=()):
+        """Free driver's modules, except those in `keep`."""
+        with self._lock:
+            for module in [m for m, held in self._holders.items()
+                           if held[0] is driver and m not in keep]:
+                del self._holders[module]
+
+    def usage(self):
+        """Return {(controller, slot): {"owner": str, "since": epoch seconds}}."""
+        with self._lock:
+            return {m: {"owner": held[1], "since": held[2]} for m, held in self._holders.items()}
 
 
 def _integer(value, name, minimum=1):
@@ -75,10 +135,20 @@ class Driver:
     def __init__(
         self, device_name="OPX1000", logger=None, dummy=False, *,
         qop_ip=None, cluster_name=None, hardware_config=None, mw_output_limits=None,
+        module_lock=None, owner=None,
     ):
         """mw_output_limits: MW safety allowlist; defaults to OPX1000Config's.
-        A hardware_config that breaks MW safety limits is rejected here."""
+        A hardware_config that breaks MW safety limits is rejected here.
+        module_lock: ModuleLock shared with other sessions (the server passes one);
+        owner: label shown to others when this session holds a module.
+        """
         self.dev = device_name
+        self.owner = device_name if owner is None else owner
+        self._module_lock = ModuleLock() if module_lock is None else module_lock
+        self._lock = threading.RLock()  # guards QM/job state against other sessions
+        self._hw_job = None
+        self._cached_results = None
+        self._cached_for = None
         self.log = None
         if logger is not None:
             from pylabnet.utils.logging.logger import LogHandler
@@ -729,6 +799,13 @@ class Driver:
         gate live time, not host wall time. Saturated runs return rate/live time
         as None rather than a misleading dark-count estimate.
         """
+        with self._lock:
+            if self._cached_results is not None and self.job is self._cached_for:
+                # Fetched when this session handed its modules to another session.
+                return deepcopy(self._cached_results)
+            return self._fetch_results(timeout)
+
+    def _fetch_results(self, timeout):
         if self.job is None or self.job is not self._result_job or not self._last_result_specs:
             raise RuntimeError("No submitted acquisition results are available")
         if self.job.get_status() != "Done":
@@ -908,34 +985,144 @@ class Driver:
         if self.dummy:
             raise RuntimeError("dummy=True allows offline building only")
         sequence = self.build_program()
-        if simulate:
-            job = self._simulate(sequence, duration=duration)
-        else:
-            qmm = self._get_qmm()
-            if self.qm is not None:
-                self.qm.close()
-                self.qm = None
-            self.qm = qmm.open_qm(self.config, close_other_machines=False)
-            job = self.qm.execute(sequence)
-        self.job = job
-        self._result_job = job
-        self._last_result_specs = deepcopy(self._result_specs)
-        self.stack = []
-        self.adding_to_stack = False
+        with self._lock:
+            if simulate:
+                job = self._simulate(sequence, duration=duration)
+            else:
+                job = self._run_on_hardware(sequence)
+            self.job = job
+            self._result_job = job
+            self._last_result_specs = deepcopy(self._result_specs)
+            self._cached_results = self._cached_for = None
+            self.stack = []
+            self.adding_to_stack = False
         if wait:
             job.wait_until("Done", timeout=timeout)
         return job
 
+    def _used_modules(self, config):
+        """Return the set of (controller, slot) modules any element uses."""
+        refs = []
+        for element in config.get("elements", {}).values():
+            for key in ("singleInput", "MWInput", "MWOutput"):
+                if key in element:
+                    refs.append(element[key].get("port"))
+            refs.extend(element.get("outputs", {}).values())
+            refs.extend(element.get("mixInputs", {}).get(k) for k in ("I", "Q"))
+            for key in ("singleInputCollection", "multipleInputs"):
+                refs.extend(element.get(key, {}).get("inputs", {}).values())
+        modules = set()
+        for ref in refs:
+            if ref is None:
+                continue
+            if not isinstance(ref, (tuple, list)) or len(ref) != 3:
+                raise ValueError("OPX1000 ports must be (controller, slot, port); got {}".format(ref))
+            modules.add((ref[0], ref[1]))
+        return modules
+
+    def _qm_config(self, modules):
+        """Copy of self.config declaring only `modules`, so the QM claims only them.
+
+        LF modules keep every port, so QOP itself refuses anyone else on that
+        module, even someone outside this server. MW modules keep only the ports
+        actually configured: declaring a MW port turns its upconverter on.
+        """
+        config = deepcopy(self.config)
+        controllers = {}
+        for name, control in config["controllers"].items():
+            fems = {slot: fem for slot, fem in control.get("fems", {}).items()
+                    if (name, slot) in modules}
+            if fems:
+                controllers[name] = dict(control, fems=fems)
+        config["controllers"] = controllers
+        return config
+
+    def _run_on_hardware(self, sequence):
+        """Claim this program's modules, open a QM on only them, and submit."""
+        qmm = self._get_qmm()
+        modules = self._used_modules(self.config)
+        self._module_lock.claim(self, modules)
+        try:
+            if self.qm is not None:
+                self.qm.close()
+                self.qm = None
+            try:
+                self.qm = qmm.open_qm(self._qm_config(modules), close_other_machines=False)
+            except Exception as exc:
+                raise ModuleBusyError(
+                    "Quantum Machines refused to open {} (probably in use by a program "
+                    "outside this server): {}".format(
+                        ", ".join("{} slot {}".format(*m) for m in sorted(modules)), exc)
+                ) from exc
+            job = self.qm.execute(sequence)
+        except Exception:
+            self._close_qm_quietly()
+            self._module_lock.release(self)
+            raise
+        self._module_lock.release(self, keep=modules)
+        self._hw_job = job
+        return job
+
+    def _close_qm_quietly(self):
+        qm, self.qm = self.qm, None
+        if qm is not None:
+            try:
+                qm.close()
+            except Exception:
+                pass
+
+    def _release_if_finished(self):
+        """Called by ModuleLock for another session: if this session's hardware
+        job has finished, keep its results, close its QM, free its modules, and
+        return True. Returns False (keeps the modules) otherwise, or if this
+        session is busy right now."""
+        if not self._lock.acquire(blocking=False):
+            return False
+        try:
+            job = self._hw_job
+            if self.qm is not None and job is not None:
+                if job.get_status() not in _FINISHED_JOB_STATES:
+                    return False
+                if (job is self._result_job and self._last_result_specs
+                        and self._cached_results is None):
+                    try:
+                        self._cached_results = self._fetch_results(timeout=10)
+                        self._cached_for = job
+                    except Exception as exc:
+                        if self.log is not None:
+                            self.log.warn("Could not keep results before releasing "
+                                          "modules: {}".format(exc))
+            self._close_qm_quietly()
+            self._module_lock.release(self)
+            return True
+        except Exception:
+            return False
+        finally:
+            self._lock.release()
+
+    def module_usage(self):
+        """Who holds which module, across every session sharing this lock."""
+        return self._module_lock.usage()
+
     def close(self):
-        """Close only this driver's QM and manager connection; stop its jobs."""
-        if self.qm is not None:
-            self.qm.close()
-            self.qm = None
-        if self.qmm is not None:
-            # qmm.close() was introduced in qm-qua 1.3.1.
-            if hasattr(self.qmm, "close"):
-                self.qmm.close()
-            self.qmm = None
-        self.job = None
-        self._result_job = None
-        self._last_result_specs = {}
+        """Close only this driver's QM and manager connection; stop its jobs.
+
+        Frees every module this session held.
+        """
+        with self._lock:
+            try:
+                if self.qm is not None:
+                    self.qm.close()
+                    self.qm = None
+                if self.qmm is not None:
+                    # qmm.close() was introduced in qm-qua 1.3.1.
+                    if hasattr(self.qmm, "close"):
+                        self.qmm.close()
+                    self.qmm = None
+            finally:
+                self._module_lock.release(self)
+                self.job = None
+                self._hw_job = None
+                self._result_job = None
+                self._last_result_specs = {}
+                self._cached_results = self._cached_for = None

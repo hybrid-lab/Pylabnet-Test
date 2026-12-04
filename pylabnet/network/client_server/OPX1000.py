@@ -1,16 +1,66 @@
 """Pylabnet RPC interface for the finite LF-FEM OPX1000 driver.
 
-The server owns the driver, pending sequence, and QM jobs. Use one experiment
-at a time per server: separate clients do not get independent sequence stacks.
+Several people can use one OPX1000 server at once. Each client connection gets
+its own driver session: its own sequence stack, QM, job and results. A job
+claims the whole modules (FEM slots) it uses; another session's job on any of
+those modules fails with ModuleBusyError until the first job finishes. Jobs
+on different modules run side by side. When a client disconnects, its job is
+stopped and its modules are freed.
+
 Complex results travel as pickled values, following other Pylabnet wrappers;
 QM job/program objects never leave the server.
 """
 
 import pickle
+import threading
 
 from pylabnet.hardware.quantum_machines import OPX1000Config as defaults
 from pylabnet.network.core.client_base import ClientBase
 from pylabnet.network.core.service_base import ServiceBase
+
+
+class Sessions:
+    """Makes one driver per client connection; all share one ModuleLock.
+
+    driver_factory(module_lock=..., owner=...) must return a new Driver.
+    """
+
+    def __init__(self, driver_factory):
+        from pylabnet.hardware.quantum_machines.OPX1000 import ModuleLock
+        self._factory = driver_factory
+        self.module_lock = ModuleLock()
+        self._drivers = set()
+        self._lock = threading.Lock()
+
+    def open(self, owner):
+        driver = self._factory(module_lock=self.module_lock, owner=owner)
+        with self._lock:
+            self._drivers.add(driver)
+        return driver
+
+    def close(self, driver):
+        """Stop the session's job and free its modules."""
+        with self._lock:
+            self._drivers.discard(driver)
+        driver.close()
+
+    def close_all(self):
+        with self._lock:
+            drivers, self._drivers = list(self._drivers), set()
+        for driver in drivers:
+            try:
+                driver.close()
+            except Exception:
+                pass
+
+
+def _peer_label(conn):
+    """'host:port' of the client, for 'held by' messages."""
+    try:
+        host, port = conn._config["endpoints"][1][:2]
+        return "{}:{}".format(host, port)
+    except Exception:
+        return "unknown client"
 
 
 def _decode_waveform(kwargs):
@@ -21,9 +71,36 @@ def _decode_waveform(kwargs):
 
 
 class Service(ServiceBase):
+    """With `sessions`, rpyc must be given this class (e.g. via classpartial)
+    so each connection gets its own Service and driver. Without it, the
+    driver comes from assign_module and is shared by whoever connects."""
+
+    def __init__(self, sessions=None, logger=None):
+        super().__init__()
+        self._sessions = sessions
+        self._simulated_job = None
+        if logger is not None:
+            self.assign_logger(logger=logger)
+
+    def on_connect(self, conn):
+        super().on_connect(conn)
+        if self._sessions is not None:
+            self._module = self._sessions.open(owner=_peer_label(conn))
+
+    def on_disconnect(self, conn):
+        try:
+            if self._sessions is not None and self._module is not None:
+                self._sessions.close(self._module)  # stops its job, frees its modules
+                self._module = None
+        finally:
+            super().on_disconnect(conn)
+
     def assign_module(self, module):
         super().assign_module(module)
         self._simulated_job = None
+
+    def exposed_get_module_usage(self):
+        return pickle.dumps(self._module.module_usage())
 
     def exposed_build_stack(self):
         return self._module.build_stack()
@@ -109,9 +186,11 @@ class Service(ServiceBase):
         self._simulated_job = None
 
     def close_server(self):
-        """Release QM resources before the usual Pylabnet process shutdown."""
+        """Release every session's QM before the usual Pylabnet process shutdown."""
         try:
             self.exposed_close()
+            if self._sessions is not None:
+                self._sessions.close_all()
         finally:
             super().close_server()
 
@@ -224,10 +303,15 @@ class Client(ClientBase):
         """
         return pickle.loads(self._service.exposed_get_simulated_samples())
 
-    def close(self):
-        """Stop/release the driver's QM resources; leave the RPC server available.
+    def get_module_usage(self):
+        """Return {(controller, slot): {"owner": "host:port", "since": epoch s}}
+        for every module currently held by any session on this server."""
+        return pickle.loads(self._service.exposed_get_module_usage())
 
-        This affects the shared driver, including jobs submitted by other clients.
-        It does not disconnect this client. close_server() stops the whole server.
+    def close(self):
+        """Stop this client's job and free its modules; stay connected.
+
+        Other clients' jobs are not affected. close_server() stops the whole
+        server and every client's jobs.
         """
         return self._service.exposed_close()

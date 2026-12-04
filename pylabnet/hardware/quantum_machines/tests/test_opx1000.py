@@ -157,7 +157,11 @@ class DriverTests(unittest.TestCase):
         ):
             job = self.driver.execute(timeout=2)
         old_qm.close.assert_called_once_with()
-        manager.open_qm.assert_called_once_with(self.driver.config, close_other_machines=False)
+        # The QM declares only the module the program uses (LF slot 3, all its ports).
+        expected = deepcopy(self.driver.config)
+        fems = expected["controllers"]["con1"]["fems"]
+        expected["controllers"]["con1"]["fems"] = {3: fems[3]}
+        manager.open_qm.assert_called_once_with(expected, close_other_machines=False)
         job.wait_until.assert_called_once_with("Done", timeout=2)
         self.assertIs(self.driver.job, job)
         self.assertEqual(self.driver.stack, [])
