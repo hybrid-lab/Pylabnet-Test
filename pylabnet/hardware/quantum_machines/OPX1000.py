@@ -6,10 +6,11 @@ and execution import qm-qua lazily. No connection is made by the constructor.
 
 from collections import defaultdict
 from copy import deepcopy
-from math import exp, isfinite
+from math import exp, hypot, isfinite, log10
 from numbers import Integral
 
 from . import OPX1000Config as opx_cfg
+
 
 
 def _integer(value, name, minimum=1):
@@ -28,6 +29,28 @@ def _finite(value, name):
     if not isfinite(value):
         raise ValueError("{} must be a finite number".format(name))
     return value
+
+
+def _whole_hz(value, name):
+    value = _finite(value, name)
+    if not value.is_integer():
+        raise ValueError("{} must be a whole number of Hz".format(name))
+    return value
+
+
+def _gaussian_samples(amplitude, length, gauss_sd):
+    """Gaussian of `length` samples: zero endpoints, sampled peak equal to amplitude."""
+    amplitude = _finite(amplitude, "amplitude")
+    sigma = length / 5 if gauss_sd is None else _finite(gauss_sd, "gauss_sd")
+    if sigma <= 0:
+        raise ValueError("gauss_sd must be positive")
+    center = (length - 1) / 2
+    envelope = [exp(-0.5 * ((i - center) / sigma) ** 2) for i in range(length)]
+    edge = envelope[0]
+    span = max(envelope) - edge
+    if span <= 0:
+        raise ValueError("gauss_sd cannot be represented at this pulse length")
+    return [amplitude * ((value - edge) / span) for value in envelope]
 
 
 def _duration_ns(value):
@@ -51,8 +74,10 @@ def _qua():
 class Driver:
     def __init__(
         self, device_name="OPX1000", logger=None, dummy=False, *,
-        qop_ip=None, cluster_name=None, hardware_config=None,
+        qop_ip=None, cluster_name=None, hardware_config=None, mw_output_limits=None,
     ):
+        """mw_output_limits: MW safety allowlist; defaults to OPX1000Config's.
+        A hardware_config that breaks MW safety limits is rejected here."""
         self.dev = device_name
         self.log = None
         if logger is not None:
@@ -64,6 +89,10 @@ class Driver:
         self._base_config = deepcopy(
             opx_cfg.config if hardware_config is None else hardware_config
         )
+        self._mw_limits = deepcopy(
+            opx_cfg.mw_output_limits if mw_output_limits is None else mw_output_limits
+        )
+        self._check_mw_safety(self._base_config)
         self.config = deepcopy(self._base_config)
         self.elem_counters = defaultdict(int)
         self.elems = []
@@ -118,7 +147,7 @@ class Driver:
         if controller_config.get("type") != "opx1000":
             raise ValueError("Controller must be configured as opx1000")
         if fem["type"] != "LF":
-            raise ValueError("DC/AO creation requires an LF-FEM; MWInput is not supported")
+            raise ValueError("DC/AO creation requires an LF-FEM; use create_new_mw_elem for MW-FEM")
         if channel not in range(1, 9) or channel not in fem.get("analog_outputs", {}):
             raise ValueError("ao_channel must select a configured LF output port 1-8")
         port_config = fem["analog_outputs"][channel]
@@ -138,17 +167,7 @@ class Driver:
             samples = [_finite(amplitude, "amplitude")]
             waveform = {"type": "constant", "sample": samples[0]}
         elif pulse == "gauss":
-            amplitude = _finite(amplitude, "amplitude")
-            sigma = length / 5 if gauss_sd is None else _finite(gauss_sd, "gauss_sd")
-            if sigma <= 0:
-                raise ValueError("gauss_sd must be positive")
-            center = (length - 1) / 2
-            envelope = [exp(-0.5 * ((i - center) / sigma) ** 2) for i in range(length)]
-            edge = envelope[0]
-            span = max(envelope) - edge
-            if span <= 0:
-                raise ValueError("gauss_sd cannot be represented at this pulse length")
-            samples = [amplitude * ((value - edge) / span) for value in envelope]
+            samples = _gaussian_samples(amplitude, length, gauss_sd)
             waveform = {"type": "arbitrary", "samples": samples}
         elif pulse == "arbitrary":
             if wave_function is None:
@@ -253,6 +272,340 @@ class Driver:
             frequency=0, fem_slot=fem_slot, controller=controller,
         )
         self.stack.append(("pulse_train", element, pulse_count, gap // 4))
+        return element
+
+    # ------------------------------------------------------------------
+    # MW-FEM output. Everything is checked twice: when an element is created,
+    # and again over the whole config right before a program is built.
+    # ------------------------------------------------------------------
+    _MW_PORT_KEYS = {
+        "band", "full_scale_power_dbm", "upconverters", "sampling_rate", "delay", "shareable",
+    }
+
+    def _mw_port_limits(self, slot, port):
+        """Return (min Hz, max Hz, max dBm) allowed on a MW output, or refuse."""
+        limits = self._mw_limits.get((slot, port))
+        if limits is None:
+            raise ValueError(
+                "MW output on slot {} port {} is not enabled. Add it to "
+                "OPX1000Config.mw_output_limits with frequency and power limits that are "
+                "safe for the connected device first".format(slot, port)
+            )
+        name = "mw_output_limits[({}, {})]".format(slot, port)
+        if not isinstance(limits, dict) or set(limits) != {
+                "min_frequency_hz", "max_frequency_hz", "max_power_dbm"}:
+            raise ValueError(name + " needs exactly min_frequency_hz, max_frequency_hz, "
+                             "max_power_dbm")
+        low = _finite(limits["min_frequency_hz"], name + " min_frequency_hz")
+        high = _finite(limits["max_frequency_hz"], name + " max_frequency_hz")
+        max_power = _finite(limits["max_power_dbm"], name + " max_power_dbm")
+        hw_low = min(band[0] for band in opx_cfg.mw_bands_hz.values())
+        hw_high = max(band[1] for band in opx_cfg.mw_bands_hz.values())
+        if not hw_low <= low < high <= hw_high:
+            raise ValueError(name + " frequency window must lie within {}-{} Hz".format(
+                hw_low, hw_high))
+        if max_power > opx_cfg.mw_full_scale_power_dbm_range[1]:
+            raise ValueError(name + " max_power_dbm exceeds the hardware maximum")
+        return low, high, max_power
+
+    def _mw_check_span(self, slot, port, band, lo_hz, if_hz):
+        """Refuse unless LO and LO +/- |IF| are inside the band and the port window."""
+        low, high, _ = self._mw_port_limits(slot, port)
+        band_low, band_high = opx_cfg.mw_bands_hz[band]
+        if abs(if_hz) > opx_cfg.mw_max_abs_if_hz:
+            raise ValueError("|IF| must be <= {} Hz".format(opx_cfg.mw_max_abs_if_hz))
+        f_min, f_max = lo_hz - abs(if_hz), lo_hz + abs(if_hz)
+        if f_min < band_low or f_max > band_high:
+            raise ValueError(
+                "Slot {} port {}: emitted frequencies {}-{} Hz fall outside band {} "
+                "({}-{} Hz)".format(slot, port, f_min, f_max, band, band_low, band_high)
+            )
+        if f_min < low or f_max > high:
+            raise ValueError(
+                "Slot {} port {}: emitted frequencies {}-{} Hz fall outside the allowed "
+                "window {}-{} Hz in mw_output_limits".format(slot, port, f_min, f_max, low, high)
+            )
+
+    def _mw_check_port(self, slot, port, port_config):
+        """Validate one MW output port's config; return (band, full scale dBm)."""
+        _, _, max_power = self._mw_port_limits(slot, port)
+        if not isinstance(port_config, dict) or set(port_config) - self._MW_PORT_KEYS:
+            raise ValueError("MW port config may only use keys {}".format(
+                sorted(self._MW_PORT_KEYS)))
+        band = port_config.get("band")
+        if isinstance(band, bool) or band not in opx_cfg.mw_bands_hz:
+            raise ValueError("MW band must be one of {}".format(sorted(opx_cfg.mw_bands_hz)))
+        fs_low, fs_high = opx_cfg.mw_full_scale_power_dbm_range
+        # -11 dBm is the SDK default when the key is absent.
+        full_scale = _integer(port_config.get("full_scale_power_dbm", fs_low),
+                              "full_scale_power_dbm", minimum=fs_low)
+        if full_scale > fs_high:
+            raise ValueError("full_scale_power_dbm must be {}..{}".format(fs_low, fs_high))
+        if full_scale > max(max_power, fs_low):
+            raise ValueError(
+                "Slot {} port {}: full_scale_power_dbm {} exceeds max_power_dbm {} in "
+                "mw_output_limits".format(slot, port, full_scale, max_power)
+            )
+        if port_config.get("sampling_rate", 1e9) != 1e9:
+            raise ValueError("MW outputs run at 1 GS/s only")
+        upconverters = port_config.get("upconverters")
+        if (not isinstance(upconverters, dict) or not upconverters
+                or set(upconverters) - {1, 2}):
+            raise ValueError("MW port needs upconverters {1: {...}} and/or {2: {...}}")
+        for index, upconverter in upconverters.items():
+            if not isinstance(upconverter, dict) or set(upconverter) != {"frequency"}:
+                raise ValueError("Upconverter {} must be {{'frequency': Hz}}".format(index))
+            lo_hz = _whole_hz(upconverter["frequency"], "upconverter frequency")
+            self._mw_check_span(slot, port, band, lo_hz, 0)
+        return band, full_scale
+
+    @staticmethod
+    def _mw_check_coupled_bands(slot, outputs):
+        for a, b in opx_cfg.mw_coupled_output_pairs:
+            if a in outputs and b in outputs:
+                band_a, band_b = outputs[a]["band"], outputs[b]["band"]
+                if band_a != band_b and {band_a, band_b} != {1, 3}:
+                    raise ValueError(
+                        "Slot {} outputs {} and {} are coupled: they must share a band or "
+                        "use bands 1 and 3".format(slot, a, b)
+                    )
+
+    @staticmethod
+    def _mw_iq_samples(config, pulse_name):
+        """Return (I, Q) sample lists for a MW pulse; a constant gives one sample."""
+        try:
+            names = config["pulses"][pulse_name]["waveforms"]
+        except KeyError:
+            raise ValueError("MW pulse {} is missing or has no waveforms".format(pulse_name)) from None
+        if set(names) != {"I", "Q"}:
+            raise ValueError("MW pulse {} needs exactly I and Q waveforms".format(pulse_name))
+        result = []
+        for key in ("I", "Q"):
+            waveform = config["waveforms"].get(names[key])
+            if waveform is None:
+                raise ValueError("Unknown waveform: {}".format(names[key]))
+            if waveform.get("type") == "constant":
+                samples = [waveform.get("sample")]
+            elif waveform.get("type") == "arbitrary":
+                samples = waveform.get("samples")
+            else:
+                raise ValueError("MW waveforms must be constant or arbitrary")
+            result.append([_finite(value, "MW waveform sample") for value in samples])
+        i_samples, q_samples = result
+        # A constant pairs with every sample of an arbitrary partner.
+        if len(i_samples) == 1:
+            i_samples = i_samples * len(q_samples)
+        if len(q_samples) == 1:
+            q_samples = q_samples * len(i_samples)
+        if len(i_samples) != len(q_samples):
+            raise ValueError("MW pulse {}: I and Q lengths differ".format(pulse_name))
+        return i_samples, q_samples
+
+    def _mw_check_power(self, slot, port, full_scale, i_samples, q_samples):
+        _, _, max_power = self._mw_port_limits(slot, port)
+        peak = max(hypot(i, q) for i, q in zip(i_samples, q_samples))
+        if peak >= 1:
+            raise ValueError("MW I/Q samples must stay inside full scale: |I + jQ| < 1")
+        if peak > 0:
+            peak_dbm = full_scale + 20 * log10(peak)
+            if peak_dbm > max_power + 1e-9:
+                raise ValueError(
+                    "Slot {} port {}: pulse peak {:.2f} dBm exceeds max_power_dbm {} in "
+                    "mw_output_limits".format(slot, port, peak_dbm, max_power)
+                )
+
+    def _check_mw_safety(self, config):
+        """Audit a whole QUA config. Refuses anything MW the allowlist doesn't permit,
+        including content placed in hardware_config or edited into self.config directly."""
+        mw_fems = {}
+        for controller, control in config.get("controllers", {}).items():
+            for slot, fem in control.get("fems", {}).items():
+                if fem.get("type") != "MW":
+                    continue
+                if set(fem) - {"type", "analog_outputs"}:
+                    raise ValueError(
+                        "MW-FEM slot {}: only analog_outputs are supported (MW inputs and "
+                        "digital ports are not)".format(slot)
+                    )
+                outputs = fem.get("analog_outputs", {})
+                bands = {}
+                for port, port_config in outputs.items():
+                    band, _ = self._mw_check_port(slot, port, port_config)
+                    bands[port] = {"band": band}
+                self._mw_check_coupled_bands(slot, bands)
+                mw_fems[(controller, slot)] = outputs
+
+        def is_mw(port_ref):
+            return isinstance(port_ref, (tuple, list)) and tuple(port_ref[:2]) in mw_fems
+
+        for name, element in config.get("elements", {}).items():
+            if "MWOutput" in element:
+                raise ValueError("Element {}: MW inputs (MWOutput) are not supported".format(name))
+            refs = []
+            if "singleInput" in element:
+                refs.append(element["singleInput"].get("port"))
+            refs.extend(element.get("outputs", {}).values())
+            mix = element.get("mixInputs", {})
+            refs.extend(mix.get(key) for key in ("I", "Q"))
+            if any(is_mw(ref) for ref in refs):
+                raise ValueError("Element {}: MW-FEM ports may only be used via MWInput".format(name))
+            if "MWInput" not in element:
+                continue
+            mw_input = element["MWInput"]
+            port_ref = tuple(mw_input.get("port", ()))
+            if len(port_ref) != 3 or port_ref[:2] not in mw_fems:
+                raise ValueError("Element {}: MWInput port must be (controller, MW slot, port)".format(name))
+            controller, slot, port = port_ref
+            outputs = mw_fems[(controller, slot)]
+            if port not in outputs:
+                raise ValueError("Element {}: MW slot {} port {} is not configured".format(
+                    name, slot, port))
+            port_config = outputs[port]
+            index = mw_input.get("upconverter", 1)
+            if index not in port_config["upconverters"]:
+                raise ValueError("Element {}: upconverter {} is not configured".format(name, index))
+            lo_hz = _whole_hz(port_config["upconverters"][index]["frequency"], "upconverter frequency")
+            if_hz = _whole_hz(element.get("intermediate_frequency", 0), "intermediate_frequency")
+            self._mw_check_span(slot, port, port_config["band"], lo_hz, if_hz)
+            full_scale = port_config.get(
+                "full_scale_power_dbm", opx_cfg.mw_full_scale_power_dbm_range[0])
+            for pulse_name in element.get("operations", {}).values():
+                i_samples, q_samples = self._mw_iq_samples(config, pulse_name)
+                self._mw_check_power(slot, port, full_scale, i_samples, q_samples)
+
+    def create_new_mw_elem(
+        self, pulse="const", mw_channel=None, *, fem_slot=None, band=None,
+        upconverter_frequency_hz=None, if_frequency_hz=0, full_scale_power_dbm=-11,
+        fs_amplitude=0.1, length=opx_cfg.default_length, wave_function_i=None,
+        wave_function_q=None, gauss_sd=None, upconverter=1,
+        controller=opx_cfg.default_controller,
+    ):
+        """Create a MW-FEM output element plus I/Q pulse; return its unique name.
+
+        The port must first be enabled in OPX1000Config.mw_output_limits.
+        mw_channel: MW output port 1-8. fem_slot: MW slot (1 or 2), required.
+        band: 1 (50 MHz-5.5 GHz), 2 (4.5-7.5 GHz) or 3 (6.5-10.5 GHz), required.
+        upconverter_frequency_hz: LO in Hz, required. if_frequency_hz: Hz, may be
+        negative; the emitted tone is LO + IF. full_scale_power_dbm: integer dBm into
+        50 ohm at amplitude 1. fs_amplitude, wave_function_i/_q: FRACTIONS OF FULL SCALE
+        (not volts), |I + jQ| < 1; amplitude is linear in voltage, so 0.1 is -20 dB.
+        pulse: const or gauss (in-phase only), or arbitrary (I/Q samples, one per ns).
+        All pulses on one port in a stack share its band, full scale and LO.
+        """
+        channel = _integer(mw_channel, "mw_channel")
+        if fem_slot is None or band is None or upconverter_frequency_hz is None:
+            raise ValueError("MW pulses need explicit fem_slot, band and upconverter_frequency_hz")
+        slot = _integer(fem_slot, "fem_slot")
+        try:
+            controller_config = self.config["controllers"][controller]
+            fem = controller_config["fems"][slot]
+        except KeyError:
+            raise ValueError("Unknown controller/FEM: {} slot {}".format(controller, slot)) from None
+        if controller_config.get("type") != "opx1000" or fem.get("type") != "MW":
+            raise ValueError("create_new_mw_elem requires an OPX1000 MW-FEM slot")
+        if channel not in opx_cfg.mw_output_ports:
+            raise ValueError("mw_channel must be a MW output port 1-8")
+        self._mw_port_limits(slot, channel)  # refuse early if the port isn't enabled
+        if isinstance(upconverter, bool) or upconverter not in (1, 2):
+            raise ValueError("upconverter must be 1 or 2")
+        lo_hz = _whole_hz(upconverter_frequency_hz, "upconverter_frequency_hz")
+        if_hz = _whole_hz(if_frequency_hz, "if_frequency_hz")
+        length = _duration_ns(length)
+
+        # Work on copies; self.config changes only after every check passes.
+        outputs = deepcopy(fem.get("analog_outputs", {}))
+        port_config = outputs.get(channel)
+        if port_config is None:
+            port_config = {"band": band, "full_scale_power_dbm": full_scale_power_dbm,
+                           "upconverters": {}}
+        elif (port_config.get("band") != band
+              or port_config.get("full_scale_power_dbm") != full_scale_power_dbm):
+            raise ValueError(
+                "Slot {} port {} already uses band {} and full scale {} dBm in this stack; "
+                "all its pulses must match".format(
+                    slot, channel, port_config.get("band"),
+                    port_config.get("full_scale_power_dbm"))
+            )
+        existing = port_config["upconverters"].get(upconverter)
+        if existing is not None and existing.get("frequency") != lo_hz:
+            raise ValueError("Upconverter {} on slot {} port {} is already at {} Hz".format(
+                upconverter, slot, channel, existing.get("frequency")))
+        port_config["upconverters"][upconverter] = {"frequency": lo_hz}
+        outputs[channel] = port_config
+        band, full_scale = self._mw_check_port(slot, channel, port_config)
+        self._mw_check_coupled_bands(slot, outputs)
+        self._mw_check_span(slot, channel, band, lo_hz, if_hz)
+
+        if pulse == "const":
+            i_wave = {"type": "constant", "sample": _finite(fs_amplitude, "fs_amplitude")}
+            q_wave = {"type": "constant", "sample": 0.0}
+        elif pulse == "gauss":
+            i_wave = {"type": "arbitrary",
+                      "samples": _gaussian_samples(fs_amplitude, length, gauss_sd)}
+            q_wave = {"type": "constant", "sample": 0.0}
+        elif pulse == "arbitrary":
+            if wave_function_i is None:
+                raise ValueError("Arbitrary MW pulses require wave_function_i (and optionally _q)")
+            i_samples = [_finite(v, "wave_function_i sample") for v in wave_function_i]
+            q_samples = ([0.0] * length if wave_function_q is None
+                         else [_finite(v, "wave_function_q sample") for v in wave_function_q])
+            if len(i_samples) != length or len(q_samples) != length:
+                raise ValueError("At 1 GS/s, wave_function_i/_q need exactly length samples")
+            i_wave = {"type": "arbitrary", "samples": i_samples}
+            q_wave = {"type": "arbitrary", "samples": q_samples}
+        else:
+            raise ValueError("pulse must be const, gauss, or arbitrary")
+        probe = {"pulses": {"p": {"waveforms": {"I": "i", "Q": "q"}}},
+                 "waveforms": {"i": i_wave, "q": q_wave}}
+        self._mw_check_power(slot, channel, full_scale, *self._mw_iq_samples(probe, "p"))
+
+        key = ("mw", controller, slot, channel)
+        while True:
+            self.elem_counters[key] += 1
+            name = "mw_{}_fem{}_ch{}_{}".format(controller, slot, channel, self.elem_counters[key])
+            pulse_name = name + "_pulse"
+            wf_i, wf_q = name + "_I_wf", name + "_Q_wf"
+            if (name not in self.config["elements"] and pulse_name not in self.config["pulses"]
+                    and wf_i not in self.config["waveforms"]
+                    and wf_q not in self.config["waveforms"]):
+                break
+        fem["analog_outputs"] = outputs
+        self.config["elements"][name] = {
+            "MWInput": {"port": (controller, slot, channel), "upconverter": upconverter},
+            "intermediate_frequency": int(if_hz),
+            "operations": {pulse: pulse_name},
+        }
+        self.config["pulses"][pulse_name] = {
+            "operation": "control", "length": length,
+            "waveforms": {"I": wf_i, "Q": wf_q},
+        }
+        self.config["waveforms"][wf_i] = i_wave
+        self.config["waveforms"][wf_q] = q_wave
+        self.elems.append(name)
+        return name
+
+    def set_mw_pulse(self, pulse=None, mw_channel=None, element=None, **creation):
+        """Queue ONE finite MW pulse; return its element name.
+
+        With element=None a new element is made with create_new_mw_elem(pulse,
+        mw_channel, **creation); see that method for the (required) keywords.
+        """
+        self._require_stack()
+        if element is None:
+            element = self.create_new_mw_elem(
+                "const" if pulse is None else pulse, mw_channel, **creation)
+        elif creation:
+            raise ValueError("Creation keywords apply only when element is None")
+        if "MWInput" not in self.config["elements"].get(element, {}):
+            raise ValueError("Unknown MW element: {}".format(element))
+        operations = self.config["elements"][element]["operations"]
+        if pulse is None:
+            if len(operations) != 1:
+                raise ValueError("Specify pulse when an element has multiple operations")
+            pulse = next(iter(operations))
+        if pulse not in operations:
+            raise ValueError("Element has no operation named {}".format(pulse))
+        self.stack.append(("play", element, pulse))
         return element
 
     def _new_ai_element(self, ai_channel, length, fem_slot, controller, time_of_flight,
@@ -504,6 +857,8 @@ class Driver:
         self._require_stack()
         if not any(op[0] in ("play", "pulse_train", "measure_adc", "count_adc") for op in self.stack):
             raise RuntimeError("Queue at least one pulse or acquisition before building a program")
+        # Last line of defense before anything can reach hardware or the simulator.
+        self._check_mw_safety(self.config)
         qua = _qua()
         self._qua_streams = {}
         with qua.program() as sequence:
