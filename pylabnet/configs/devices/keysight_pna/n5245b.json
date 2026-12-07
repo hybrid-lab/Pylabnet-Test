@@ -1,0 +1,5 @@
+{
+    "device_id": "TCPIP0::192.168.0.121::hislip0::INSTR",
+    "channel": 1,
+    "port": 15210
+}

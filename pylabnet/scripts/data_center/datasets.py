@@ -2081,12 +2081,36 @@ class ImageGrid(Dataset):
         self.panels[name] = dict(label=label, view=view, item=item, hist=hist, button=button,
                                  cmap_box=cmap_box, auto=True, first=True, row=row, link=link, plot=plot)
 
+    # A map axis with more values than this gets a tick every few pixels, not every one
+    MAX_MAP_TICKS = 12
+
     @staticmethod
-    def _set_map_ticks(plot, axes):
-        """One tick per pixel of a map, at the pixel's centre, labelled with its value."""
+    def _map_tick_labels(values):
+        """Labels for map tick values: the fewest significant digits (3 to 8) that tell
+        neighbouring ticks apart, e.g. 41.45, 41.5, 41.55 rather than 41.5 for all."""
+        for digits in range(3, 9):
+            labels = [f'{v:.{digits}g}' for v in values]
+            if len(set(labels)) == len(labels):
+                return labels
+        return labels
+
+    @classmethod
+    def _set_map_ticks(cls, plot, axes):
+        """Ticks of a map at the pixels' centres, labelled with their values: one per
+        pixel for small maps; for long axes (e.g. 1001 frequencies) one every 1, 2 or 5 x
+        10^n pixels, at most MAX_MAP_TICKS."""
         for side, key in (('bottom', 'x'), ('left', 'y')):
-            values = axes[key][1]
-            plot.getAxis(side).setTicks([[(i + 0.5, f'{v:.3g}') for i, v in enumerate(values)]])
+            values = list(axes[key][1])
+            n = len(values)
+            step = 1
+            if n > cls.MAX_MAP_TICKS:
+                # Smallest 1, 2, 5 x 10^k step giving at most MAX_MAP_TICKS ticks
+                raw = n / cls.MAX_MAP_TICKS
+                k = 10 ** np.floor(np.log10(raw))
+                step = int(next(m * k for m in (1, 2, 5, 10) if m * k >= raw))
+            idx = list(range(0, n, step))
+            labels = cls._map_tick_labels([values[i] for i in idx])
+            plot.getAxis(side).setTicks([[(i + 0.5, label) for i, label in zip(idx, labels)]])
 
     def _sync_range(self, link, source):
         """Copy the range of one panel to the others of its link."""
@@ -2223,6 +2247,96 @@ class ImageGrid(Dataset):
     def _safe(name):
         """Panel name made safe for a file name."""
         return ''.join(c if c.isalnum() or c in '-_' else '_' for c in name)
+
+
+class SParameterPlot(Dataset):
+    """S-parameters against frequency: magnitude (dB) on top, phase (degrees) below, one
+    curve per S-parameter, x axes linked.
+
+    The script calls set_traces(freq_hz, {'S11': complex array, ...}) from the
+    experiment thread; drawing happens on the next GUI update. Save writes the data as
+    a .csv (freq_hz, then real and imaginary part of each S-parameter), a PNG of the
+    plots, and the metadata.
+    """
+
+    # Curve color of each S-parameter; others get white
+    COLORS = {'S11': 'y', 'S21': 'c', 'S12': 'm', 'S22': 'g'}
+
+    def visualize(self, graph, **kwargs):
+        self.glw = pg.GraphicsLayoutWidget()
+        self.gui.graph_layout.addWidget(self.glw)
+        self.title = self.glw.addLabel('', row=0, col=0)
+        self.mag_plot = self.glw.addPlot(row=1, col=0)
+        self.mag_plot.setLabel('left', '|S| (dB)')
+        self.mag_plot.showGrid(x=True, y=True, alpha=0.3)
+        self.mag_plot.addLegend()
+        self.phase_plot = self.glw.addPlot(row=2, col=0)
+        self.phase_plot.setLabel('left', 'Phase (deg)')
+        self.phase_plot.setLabel('bottom', 'Frequency (GHz)')
+        self.phase_plot.showGrid(x=True, y=True, alpha=0.3)
+        self.phase_plot.setXLink(self.mag_plot)
+        self.curves = {}    # S-parameter -> (magnitude curve, phase curve)
+        self.freq_hz = None
+        self.traces = {}    # S-parameter -> complex array
+        self.title_text = ''
+        self._new = False
+        self._lock = threading.Lock()
+
+    def set_traces(self, freq_hz, traces, title=''):
+        """Show new data. Safe to call from the experiment thread.
+
+        :param freq_hz: 1D array of frequencies, Hz
+        :param traces: dict {S-parameter name: complex 1D array, same length}
+        :param title: (str) text above the plots
+        """
+        with self._lock:
+            self.freq_hz = np.asarray(freq_hz, dtype=float)
+            self.traces = {k: np.asarray(v, dtype=complex) for k, v in traces.items()}
+            self.title_text = title
+            self._new = True
+
+    def update(self, **kwargs):
+        with self._lock:
+            if not self._new:
+                return
+            self._new = False
+            freq_hz, traces, title = self.freq_hz, dict(self.traces), self.title_text
+        self.title.setText(title)
+        f_ghz = freq_hz / 1e9
+        for name, s in traces.items():
+            if name not in self.curves:
+                pen = pg.mkPen(self.COLORS.get(name, 'w'))
+                self.curves[name] = (self.mag_plot.plot(pen=pen, name=name), self.phase_plot.plot(pen=pen))
+            with np.errstate(divide='ignore'):
+                self.curves[name][0].setData(f_ghz, 20 * np.log10(np.abs(s)))
+            self.curves[name][1].setData(f_ghz, np.degrees(np.angle(s)))
+        # S-parameters no longer measured
+        for name in [n for n in self.curves if n not in traces]:
+            for curve in self.curves.pop(name):
+                curve.getViewBox().removeItem(curve)
+            self.mag_plot.legend.removeItem(name)
+
+    def clear_data(self):
+        with self._lock:
+            self.freq_hz, self.traces, self._new = None, {}, False
+        for mag, phase in self.curves.values():
+            mag.clear()
+            phase.clear()
+
+    def save(self, filename=None, directory=None, date_dir=True, unique_id=None):
+        self.update()    # draw pending data so the PNG matches the .csv
+        with self._lock:
+            freq_hz, traces = self.freq_hz, dict(self.traces)
+        if freq_hz is not None:
+            columns, header = [freq_hz], ['freq_hz']
+            for name, s in traces.items():
+                columns += [s.real, s.imag]
+                header += [f'{name}_re', f'{name}_im']
+            path = generate_filepath(f'{filename}_{self.name}_{unique_id}', directory, date_dir) + '.csv'
+            np.savetxt(path, np.column_stack(columns), delimiter=',', header=','.join(header), comments='',
+                       fmt='%.12g')
+        pyqtgraph_save(self.glw.ci, f'{filename}_{self.name}_{unique_id}', directory, date_dir)
+        save_metadata(self.log, filename, directory, date_dir, unique_id)
 
 
 class Plot2D(Dataset):
