@@ -135,6 +135,14 @@ class Service(ServiceBase):
     def exposed_count_ai_pulses(self, **kwargs):
         return self._module.count_ai_pulses(**kwargs)
 
+    def exposed_capture_ai_pulses(self, **kwargs):
+        return self._module.capture_ai_pulses(**kwargs)
+
+    def exposed_get_capture_update(self, label="capture"):
+        if self._module.job is not None and self._module.job is self._simulated_job:
+            raise RuntimeError("Capture results require a hardware run")
+        return pickle.dumps(self._module.get_capture_update(label=label))
+
     def exposed_get_results(self, timeout=10):
         if self._module.job is not None and self._module.job is self._simulated_job:
             raise RuntimeError("Acquisition results require a hardware run")
@@ -282,6 +290,26 @@ class Client(ClientBase):
             fem_slot=fem_slot, controller=controller, time_of_flight=time_of_flight,
             label=label,
         )
+
+    def capture_ai_pulses(
+        self, ai_channel, num_blocks, threshold_adc=-500, polarity="Below", *,
+        block_ns=16000, bin_ns=4, max_tags=64, fem_slot=defaults.default_fem_slot,
+        controller=defaults.default_controller, time_of_flight=28, label="capture",
+    ):
+        """Queue back-to-back blocks that send out a waveform only around pulses.
+
+        See Driver.capture_ai_pulses; read results with get_capture_update().
+        """
+        return self._service.exposed_capture_ai_pulses(
+            ai_channel=ai_channel, num_blocks=num_blocks, threshold_adc=threshold_adc,
+            polarity=polarity, block_ns=block_ns, bin_ns=bin_ns, max_tags=max_tags,
+            fem_slot=fem_slot, controller=controller, time_of_flight=time_of_flight,
+            label=label,
+        )
+
+    def get_capture_update(self, label="capture"):
+        """Return pulses, gaps and progress since the last call; works while running."""
+        return pickle.loads(self._service.exposed_get_capture_update(label=label))
 
     def get_results(self, timeout=10):
         """Fetch completed ADC/count streams as local dictionaries/lists."""

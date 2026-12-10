@@ -161,7 +161,37 @@ Simulation is truncated to the selected preview duration (max 1e6 ns).
 For hardware runs, the plot is an ideal commanded preview, not an acquired
 output measurement. Use an oscilloscope to check the physical waveform.
 
+## Continuous pulse capture (dark counts)
+
+scripts/test_scripts/opx1000_lf_pulse_capture.py watches an LF input for the
+whole run in back-to-back 16 us blocks. In each block the OPX counts threshold
+crossings (time tagging) and sums the signal into bin_ns bins. Only a block
+with a pulse, plus the block after it, leaves the OPX, so memory grows with
+the number of pulses, not with run time (~32 kB per block at 4 ns bins).
+Every block's start time is also sent out: dead time between blocks is
+measured and shown as breaks in the timeline, never as 0.
+
+Plots update while it runs: a timeline of the whole run (spikes when zoomed
+out, recorded waveforms below ~200 us), the latest pulse, all pulses overlaid
+with their mean, and the pulse rate. Saved: recorded blocks, block times and
+counts, every arrival time, aligned pulse waveforms, and the gaps.
+zero_filled() in the script rebuilds the 0-filled signal for any time range.
+Runs are limited to 600 s for now, because the block start times (~62,500 per
+second) stay on the QM server until the job ends.
+
+Choose threshold and polarity from a light-on opx1000_lf_time_trace.py run.
+Waveform values are the OPX's integrated signal per bin, not volts.
+
+Not yet checked on hardware: that QOP accepts time tagging and sliced
+integration in one measure, the dead time per block and after a sent block,
+that bin_ns = 4 x samples_per_chunk, and the tag and timestamp units (the
+reader tells ns from 4 ns cycles by the block spacing and records which).
+
 Additional client methods:
+- capture_ai_pulses(ai_channel, num_blocks, threshold_adc=..., polarity=...,
+  bin_ns=..., fem_slot=...): queue the block loop above.
+- get_capture_update(label="capture"): pulses, gaps and progress since the
+  last call; works while the job runs.
 - get_ai_voltage(ai_channel, length=..., fem_slot=..., label=...): queue raw ADC.
 - count_ai_pulses(ai_channel, num_windows, window_ns=..., threshold_adc=...,
   polarity="Above"/"Below", max_tags=..., fem_slot=...): queue threshold counts.

@@ -131,6 +131,180 @@ def _qua():
     return qua
 
 
+# Result streams of one capture_ai_pulses() run, saved as "<label>__<name>".
+# ts: start time of every block. block, counts: one entry per block sent out.
+# tags: min(counts, max_tags) entries per block sent out. bins: num_bins each.
+CAPTURE_STREAMS = ("ts", "block", "counts", "tags", "bins")
+
+
+class _CaptureReader:
+    """Reads a capture_ai_pulses() job's streams piece by piece while it runs.
+
+    Memory stays small however long the run is: only blocks that were sent out
+    are kept, and the block start times are reduced to a dead-time total plus
+    a list of gaps longer than min_gap_ns as they arrive.
+    """
+
+    MAX_TIMES_KEPT = 1000000  # block start times held while waiting for their blocks
+    MAX_GAPS = 100000         # gaps listed one by one; all are in dead_ns regardless
+
+    def __init__(self, job, label, spec, min_gap_ns=1000):
+        import numpy as np
+        self._np = np
+        self.job, self.label, self.spec = job, label, spec
+        self.min_gap_ns = min_gap_ns
+        self._read = {name: 0 for name in CAPTURE_STREAMS}  # values fetched so far
+        self._times = np.zeros(0, dtype=np.int64)  # raw start times, from block _base on
+        self._base = 0
+        self._gaps_done = 0  # start times up to this block are already in the gap figures
+        self._t0 = self._unit = None
+        self._dead_ns = 0
+        self._overlap = self._truncated = False
+        self._gaps_listed = 0
+        self._estimated = 0
+        self._queue = {name: np.zeros(0) for name in ("block", "counts", "tags", "bins")}
+        self._stash = None
+        self._settled = False
+
+    def _values(self, name, stop):
+        start = self._read[name]
+        if stop <= start:
+            return self._np.zeros(0)
+        handle = self.job.result_handles.get("{}__{}".format(self.label, name))
+        if handle is None:
+            raise RuntimeError("Missing capture stream: {}__{}".format(self.label, name))
+        data = handle.fetch(slice(start, stop), flat_struct=True)
+        if isinstance(data, dict):
+            data = data["value"]
+        data = self._np.asarray(data)
+        if data.dtype.names and "value" in data.dtype.names:
+            data = data["value"]
+        data = data.reshape(-1)
+        if data.size != stop - start:
+            raise RuntimeError("Capture stream {} returned {} values, expected {}".format(
+                name, data.size, stop - start))
+        self._read[name] = stop
+        return data
+
+    def _count(self, name):
+        handle = self.job.result_handles.get("{}__{}".format(self.label, name))
+        if handle is None:
+            raise RuntimeError("Missing capture stream: {}__{}".format(self.label, name))
+        return int(handle.count_so_far())
+
+    def _take_times(self, new):
+        np = self._np
+        if new.size == 0:
+            return []
+        new = new.astype(np.int64)
+        if self._t0 is None:
+            self._t0 = int(new[0])
+        self._times = np.concatenate([self._times, new])
+        block_ns = self.spec["block_ns"]
+        if self._unit is None:
+            if self._times.size < 3:
+                return []
+            # The SDK does not say whether timestamps are ns or 4 ns clock cycles;
+            # blocks can't start closer together than block_ns, which tells them apart.
+            spacing = float(np.median(np.diff(self._times[:1000])))
+            self._unit = 4 if spacing < 0.6 * block_ns else 1
+        span = self._times[self._gaps_done - self._base:]
+        self._gaps_done = self._base + self._times.size - 1
+        gaps = np.diff(span) * self._unit - block_ns
+        if np.any(gaps < 0):
+            self._overlap = True
+        self._dead_ns += int(np.maximum(gaps, 0).sum())
+        long_gaps = np.flatnonzero(gaps >= self.min_gap_ns)
+        room = self.MAX_GAPS - self._gaps_listed
+        if long_gaps.size > room:
+            long_gaps, self._truncated = long_gaps[:max(room, 0)], True
+        self._gaps_listed += long_gaps.size
+        return [((int(span[g]) - self._t0) * self._unit + block_ns, int(gaps[g]))
+                for g in long_gaps]
+
+    def _block_time(self, block):
+        """ns from the first block's start, or an estimate if it was dropped."""
+        known = self._base + self._times.size
+        if self._unit is not None and self._base <= block < known:
+            return (int(self._times[block - self._base]) - self._t0) * self._unit, False
+        self._estimated += 1
+        return block * self.spec["block_ns"] + self._dead_ns * block / max(known, 1), True
+
+    def _collect(self):
+        np = self._np
+        status = self.job.get_status()
+        finished = status in _FINISHED_JOB_STATES  # read first: then the counts are final
+        if finished and not self._settled:
+            # Results can still be on their way to the server just after the job ends.
+            self.job.result_handles.wait_for_all_values(timeout=10)
+            self._settled = True
+        for name in ("block", "counts", "tags", "bins"):
+            stop = self._count(name)
+            self._queue[name] = np.concatenate([self._queue[name], self._values(name, stop)])
+        new_gaps = self._take_times(self._values("ts", self._count("ts")))
+        if finished and self._unit is None and self._times.size:
+            self._unit = 4  # too few blocks to tell; the driver's usual assumption
+            new_gaps += self._take_times(np.zeros(0, dtype=np.int64))
+        spec = self.spec
+        queue = self._queue
+        sent = min(queue["block"].size, queue["counts"].size)
+        events, tag_at, bin_at, done = [], 0, 0, 0
+        known = self._base + self._times.size
+        for n in range(sent):
+            block, counts = int(queue["block"][n]), int(queue["counts"][n])
+            n_tags = min(counts, spec["max_tags"])
+            if (queue["tags"].size - tag_at < n_tags
+                    or queue["bins"].size - bin_at < spec["num_bins"]):
+                break
+            if block >= known and not finished:
+                break  # its start time hasn't arrived yet
+            t_ns, estimated = self._block_time(block)
+            events.append({
+                "block": block, "t_ns": t_ns, "time_estimated": estimated,
+                "counts": counts, "saturated": counts >= spec["max_tags"],
+                "tags_ns": queue["tags"][tag_at:tag_at + n_tags].astype(np.int64).tolist(),
+                "bins": queue["bins"][bin_at:bin_at + spec["num_bins"]].astype(float).tolist(),
+            })
+            tag_at += n_tags
+            bin_at += spec["num_bins"]
+            done += 1
+        for name, used in (("block", done), ("counts", done), ("tags", tag_at), ("bins", bin_at)):
+            queue[name] = queue[name][used:]
+        # Later blocks sent out can only be newer than the last one read.
+        keep_from = events[-1]["block"] + 1 if events else self._base
+        keep_from = max(keep_from, known - self.MAX_TIMES_KEPT)
+        keep_from = min(keep_from, self._gaps_done, known - 1) if known else 0
+        if keep_from > self._base:
+            self._times = self._times[keep_from - self._base:]
+            self._base = keep_from
+        blocks = self._read["ts"]
+        span_ns = 0
+        if self._unit is not None and self._times.size:
+            span_ns = int(self._times[-1] - self._t0) * self._unit + spec["block_ns"]
+        handle = self.job.result_handles.get("{}__ts".format(self.label))
+        data_loss = bool(handle is not None and finished and handle.has_dataloss())
+        return {
+            "events": events, "new_gaps": new_gaps, "status": status,
+            "finished": finished and not any(q.size for q in queue.values()),
+            "blocks_measured": blocks, "blocks_requested": spec["num_blocks"],
+            "watched_ns": blocks * spec["block_ns"], "span_ns": span_ns,
+            "dead_ns": self._dead_ns, "timestamp_unit_ns": self._unit,
+            "timing_overlap": self._overlap, "gaps_truncated": self._truncated,
+            "times_estimated": self._estimated, "data_loss": data_loss,
+        }
+
+    def stash(self):
+        """Read everything now (the job has finished); later polls return it."""
+        if self._stash is None:
+            self._stash = self._collect()
+
+    def poll(self):
+        if self._stash is None:
+            return self._collect()
+        update, self._stash = self._stash, dict(self._stash, events=[], new_gaps=[])
+        return update
+
+
 class Driver:
     def __init__(
         self, device_name="OPX1000", logger=None, dummy=False, *,
@@ -174,6 +348,7 @@ class Driver:
         self._result_specs = {}
         self._last_result_specs = {}
         self._result_job = None
+        self._capture_readers = {}
 
     def build_stack(self):
         """Start a fresh sequence, resetting generated definitions and counters.
@@ -792,6 +967,66 @@ class Driver:
         self.stack.append(("count_adc", element, output, label))
         return element
 
+    def capture_ai_pulses(
+        self, ai_channel, num_blocks, threshold_adc=-500, polarity="Below", *,
+        block_ns=16000, bin_ns=4, max_tags=64, fem_slot=opx_cfg.default_fem_slot,
+        controller=opx_cfg.default_controller, time_of_flight=28, label="capture",
+    ):
+        """Queue back-to-back input blocks that keep a waveform only around pulses.
+
+        The OPX measures num_blocks consecutive blocks of block_ns. In each block
+        it counts threshold crossings (time tagging) and sums the signal into
+        bin_ns bins. A block is sent out only if it has a pulse or follows one,
+        so every pulse comes with at least block_ns of signal after it. Every
+        block's start time is sent out too, so dead time between blocks is
+        measured, not assumed. Fetch with get_capture_update() while it runs.
+
+        Waveform values are the OPX's integrated signal per bin (uncalibrated).
+        UNVERIFIED on hardware: time tagging and sliced integration in one
+        measure, bin_ns = 4 x samples_per_chunk, and the dead time per block.
+        """
+        self._check_result_label(label)
+        num_blocks = _integer(num_blocks, "num_blocks")
+        block_ns, bin_ns = _duration_ns(block_ns), _integer(bin_ns, "bin_ns", minimum=4)
+        max_tags = _integer(max_tags, "max_tags")
+        if block_ns > 16000:
+            raise ValueError("block_ns is limited to 16000 ns")
+        if bin_ns % 4 or bin_ns > 64 or block_ns % bin_ns:
+            raise ValueError("bin_ns must be 4..64, a multiple of 4 that divides block_ns")
+        if num_blocks > 2**31 - 2 or max_tags > 1024:
+            raise ValueError("Limits: 2**31 - 2 blocks, 1024 tags per block")
+        element, _, output = self._new_ai_element(
+            ai_channel, block_ns, fem_slot, controller, time_of_flight,
+            threshold_adc, polarity,
+        )
+        weights = element + "_box"
+        self.config.setdefault("integration_weights", {})[weights] = {
+            "cosine": [(1.0, block_ns)], "sine": [(0.0, block_ns)],
+        }
+        self.config["pulses"][element + "_pulse"]["integration_weights"] = {"box": weights}
+        pairs = (num_blocks + 1) // 2  # blocks run in A/B pairs, see _emit_capture
+        self._result_specs[label] = {
+            "kind": "capture", "num_blocks": 2 * pairs, "block_ns": block_ns,
+            "bin_ns": bin_ns, "num_bins": block_ns // bin_ns, "max_tags": max_tags,
+            "threshold_adc": int(threshold_adc), "polarity": polarity,
+        }
+        self.stack.append(("capture_adc", element, output, label))
+        return element
+
+    def get_capture_update(self, label="capture"):
+        """Return what a capture_ai_pulses() run produced since the last call.
+
+        Works while the job runs. See _CaptureReader.poll() for the fields.
+        """
+        with self._lock:
+            reader = self._capture_readers.get(label)
+            if reader is None:
+                spec = self._last_result_specs.get(label)
+                if self.job is None or spec is None or spec.get("kind") != "capture":
+                    raise RuntimeError("No capture_ai_pulses() run named " + repr(label))
+                reader = self._capture_readers[label] = _CaptureReader(self.job, label, spec)
+            return reader.poll()
+
     def get_results(self, timeout=10):
         """Fetch completed acquisitions as plain values; no QM objects returned.
 
@@ -836,6 +1071,14 @@ class Driver:
                 if raw.size != spec["length_ns"]:
                     raise RuntimeError("ADC sample count does not match the requested duration")
                 item["raw_adc"] = raw.tolist()
+            elif spec["kind"] == "capture":
+                # Captures are read incrementally; keep what is left for
+                # get_capture_update(), which still works after a handover.
+                reader = self._capture_readers.get(label)
+                if reader is None:
+                    reader = self._capture_readers[label] = _CaptureReader(self.job, label, spec)
+                reader.stash()
+                item["note"] = "use get_capture_update() for capture results"
             else:
                 counts = values(label).astype(np.int64)
                 starts = values(label + "__starts").astype(np.int64)
@@ -922,8 +1165,54 @@ class Driver:
                     qua.save(counts, stream)
                 self._qua_streams[label] = (stream, 0)
                 self._qua_streams[label + "__starts"] = (starts, 0)
+            elif op[0] == "capture_adc":
+                self._emit_capture(qua, *op[1:])
             else:
                 raise ValueError("Unknown stack operation: {}".format(op[0]))
+
+    def _emit_capture(self, qua, element, output, label):
+        """Blocks run in pairs into two variable sets, A and B. While block 2i+1
+        is being measured into B, the processor decides whether to send out
+        block 2i from A, and the other way round, so deciding and sending never
+        waits for the block that is being measured."""
+        spec = self._result_specs[label]
+        num_bins, max_tags = spec["num_bins"], spec["max_tags"]
+        chunk = spec["bin_ns"] // 4  # samples_per_chunk counts groups of 4 samples
+        streams = {name: qua.declare_stream() for name in CAPTURE_STREAMS}
+        i, j, block, previous = (qua.declare(int) for _ in range(4))
+        qua.assign(previous, 0)
+        sets = [(qua.declare(int), qua.declare(int, size=max_tags),
+                 qua.declare(qua.fixed, size=num_bins)) for _ in range(2)]
+
+        def measure(counts, tags, bins):
+            qua.measure(
+                "readout", element,
+                qua.time_tagging.analog(tags, spec["block_ns"], counts, output),
+                qua.integration.sliced("box", bins, chunk, output),
+                timestamp_stream=streams["ts"],
+            )
+
+        def send_if_wanted(counts, tags, bins, index):
+            qua.assign(block, index)
+            with qua.if_((counts > 0) | (previous > 0)):
+                qua.save(block, streams["block"])
+                qua.save(counts, streams["counts"])
+                with qua.for_(j, 0, (j < counts) & (j < max_tags), j + 1):
+                    qua.save(tags[j], streams["tags"])
+                with qua.for_(j, 0, j < num_bins, j + 1):
+                    qua.save(bins[j], streams["bins"])
+            qua.assign(previous, counts)
+
+        a, b = sets
+        with qua.for_(i, 0, i < spec["num_blocks"] // 2, i + 1):
+            measure(*a)
+            with qua.if_(i > 0):
+                send_if_wanted(*b, 2 * i - 1)
+            measure(*b)
+            send_if_wanted(*a, 2 * i)
+        send_if_wanted(*b, spec["num_blocks"] - 1)
+        for name, stream in streams.items():
+            self._qua_streams["{}__{}".format(label, name)] = (stream, 0)
 
     def build_program(self):
         """Build a QUA program locally without submitting or consuming the stack.
@@ -932,7 +1221,8 @@ class Driver:
         and hardware timing validation still require QOP/simulator access.
         """
         self._require_stack()
-        if not any(op[0] in ("play", "pulse_train", "measure_adc", "count_adc") for op in self.stack):
+        if not any(op[0] in ("play", "pulse_train", "measure_adc", "count_adc", "capture_adc")
+                   for op in self.stack):
             raise RuntimeError("Queue at least one pulse or acquisition before building a program")
         # Last line of defense before anything can reach hardware or the simulator.
         self._check_mw_safety(self.config)
@@ -994,6 +1284,7 @@ class Driver:
             self._result_job = job
             self._last_result_specs = deepcopy(self._result_specs)
             self._cached_results = self._cached_for = None
+            self._capture_readers = {}
             self.stack = []
             self.adding_to_stack = False
         if wait:
@@ -1126,3 +1417,4 @@ class Driver:
                 self._result_job = None
                 self._last_result_specs = {}
                 self._cached_results = self._cached_for = None
+                self._capture_readers = {}
