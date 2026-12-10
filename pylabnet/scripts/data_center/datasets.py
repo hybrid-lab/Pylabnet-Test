@@ -56,6 +56,8 @@ class Dataset():
         """
 
         self.log = LogHandler(log)
+        # Text of DataTaker's Notes tab, kept current by DataTaker while you type
+        self.notes = ''
         if 'config' in kwargs:
             self.config = kwargs['config']
         else:

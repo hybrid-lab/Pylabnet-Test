@@ -93,6 +93,9 @@ class DataTaker:
         self.gui.save.clicked.connect(self.save)
         self.gui.clearData.clicked.connect(self.clear_data)
         self.gui.load_config.clicked.connect(self.reload_config)
+        # Keep the dataset's copy of the Notes tab current, so a script can save the notes
+        # with its own data (dataset.notes), including notes typed while it runs
+        self.gui.notes.textChanged.connect(self.sync_notes)
         self.gui.showMaximized()
         self.gui.apply_stylesheet()
 
@@ -295,6 +298,7 @@ class DataTaker:
             error_msg = f"Dataset name {classname} as provided in 'define_dataset' method in experiment script is not valid."
             self.log.error(error_msg)
             return
+        self.sync_notes()
 
         # Load input dict from GUI so it is accessible for config function.
         self.load_input_dict()
@@ -314,6 +318,12 @@ class DataTaker:
         self.gui.exp_preview.setStyleSheet('font: 10pt "Consolas"; '
                                            'color: rgb(255, 255, 255); '
                                            'background-color: rgb(50, 50, 50);')
+
+    def sync_notes(self):
+        """ Copies the Notes tab text to dataset.notes. Runs in the GUI thread; scripts
+        only read the attribute (a plain string, replaced whole), so no lock is needed """
+        if self.dataset is not None:
+            self.dataset.notes = self.gui.notes.toPlainText()
 
     def clear_data(self):
         """ Clears all data from curves"""
