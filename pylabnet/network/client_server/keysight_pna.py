@@ -41,6 +41,12 @@ class Service(ServiceBase):
     def exposed_autoscale_display(self):
         return self._module.autoscale_display()
 
+    def exposed_get_delays(self):
+        return pickle.dumps(self._module.get_delays())
+
+    def exposed_set_delays(self, delays_pickle):
+        return pickle.dumps(self._module.set_delays(pickle.loads(delays_pickle)))
+
 
 class Client(ClientBase):
 
@@ -78,3 +84,13 @@ class Client(ClientBase):
 
     def autoscale_display(self):
         return self._service.exposed_autoscale_display()
+
+    def get_delays(self):
+        """dict {S-parameter: electrical delay (s)} as set on the analyzer."""
+        return pickle.loads(self._service.exposed_get_delays())
+
+    def set_delays(self, delays):
+        """Set the analyzer's electrical delay, {S-parameter: s}; screen only, the data
+        from read_data() never include it. Returns the delays now set."""
+        return pickle.loads(self._service.exposed_set_delays(
+            pickle.dumps({s: float(t) for s, t in delays.items()})))

@@ -288,6 +288,23 @@ class Driver:
                                                           is_big_endian=False, container=np.array)
         return data
 
+    def get_delays(self):
+        """Electrical delay of each measurement, dict {S-parameter: seconds}."""
+        ch = self.channel
+        return {s: float(self.device.query(f'CALC{ch}:MEAS{m}:CORR:EDEL:TIME?'))
+                for s, m in self.mnums.items()}
+
+    def set_delays(self, delays):
+        """Set the electrical delay of measurements, delays = {S-parameter: seconds}.
+        It changes only the analyzer's screen (formatted data): read_data() (SDATA) does
+        not include it (checked on the N5245B, 2026-12-10). Returns get_delays()."""
+        ch = self.channel
+        for s, tau in delays.items():
+            if s not in self.mnums:
+                raise ValueError(f'{s} is not measured (measured: {", ".join(self.mnums)})')
+            self.device.write(f'CALC{ch}:MEAS{self.mnums[s]}:CORR:EDEL:TIME {float(tau)}')
+        return self.get_delays()
+
     def autoscale_display(self):
         """Autoscale the traces in window 1 of the analyzer's screen."""
         self.device.write('DISP:WIND1:Y:AUTO')
