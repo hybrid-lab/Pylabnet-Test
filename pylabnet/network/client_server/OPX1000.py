@@ -15,9 +15,14 @@ from pylabnet.network.core.service_base import ServiceBase
 
 def _decode_waveform(kwargs):
     """Materialize waveform samples locally instead of retaining an RPC proxy."""
-    if kwargs.get("wave_function") is not None:
-        kwargs["wave_function"] = pickle.loads(kwargs["wave_function"])
+    for key in ("wave_function", "wave_function_q"):
+        if kwargs.get(key) is not None:
+            kwargs[key] = pickle.loads(kwargs[key])
     return kwargs
+
+
+def _encode_samples(samples):
+    return None if samples is None else pickle.dumps([float(value) for value in samples])
 
 
 class Service(ServiceBase):
@@ -57,6 +62,21 @@ class Service(ServiceBase):
 
     def exposed_count_ai_pulses(self, **kwargs):
         return self._module.count_ai_pulses(**kwargs)
+
+    def exposed_configure_mw_output(self, **kwargs):
+        return self._module.configure_mw_output(**kwargs)
+
+    def exposed_configure_mw_input(self, **kwargs):
+        return self._module.configure_mw_input(**kwargs)
+
+    def exposed_create_new_mw_elem(self, **kwargs):
+        return self._module.create_new_mw_elem(**_decode_waveform(kwargs))
+
+    def exposed_set_mw_pulse(self, **kwargs):
+        return self._module.set_mw_pulse(**_decode_waveform(kwargs))
+
+    def exposed_measure_mw_iq(self, **kwargs):
+        return self._module.measure_mw_iq(**kwargs)
 
     def exposed_get_results(self, timeout=10):
         if self._module.job is not None and self._module.job is self._simulated_job:
@@ -204,8 +224,71 @@ class Client(ClientBase):
             label=label,
         )
 
+    # MW-FEM methods. Nothing MW has a default: configure each MW port after
+    # build_stack(). Amplitudes are fractions of full scale (not volts), MW
+    # frequency arguments are IF in MHz, LO frequencies are Hz, power is dBm.
+
+    def configure_mw_output(
+        self, mw_port, *, band, upconverter_frequency, full_scale_power_dbm, fem_slot,
+        controller=defaults.default_controller, delay=0,
+    ):
+        """Set an MW output's band, LO (Hz) and full-scale power (dBm) for this sequence."""
+        return self._service.exposed_configure_mw_output(
+            mw_port=mw_port, band=band, upconverter_frequency=upconverter_frequency,
+            full_scale_power_dbm=full_scale_power_dbm, fem_slot=fem_slot,
+            controller=controller, delay=delay,
+        )
+
+    def configure_mw_input(
+        self, mw_input, *, band, downconverter_frequency, fem_slot,
+        controller=defaults.default_controller,
+    ):
+        """Set an MW input's band and downconverter LO (Hz) for this sequence."""
+        return self._service.exposed_configure_mw_input(
+            mw_input=mw_input, band=band, downconverter_frequency=downconverter_frequency,
+            fem_slot=fem_slot, controller=controller,
+        )
+
+    def create_new_mw_elem(
+        self, pulse="const", mw_port=None, amplitude=None, length=defaults.default_length,
+        wave_function=None, frequency=0.0, gauss_sd=None, *, fem_slot,
+        controller=defaults.default_controller, wave_function_q=None,
+    ):
+        return self._service.exposed_create_new_mw_elem(
+            pulse=pulse, mw_port=mw_port, amplitude=amplitude, length=length,
+            wave_function=_encode_samples(wave_function), frequency=frequency,
+            gauss_sd=gauss_sd, fem_slot=fem_slot, controller=controller,
+            wave_function_q=_encode_samples(wave_function_q),
+        )
+
+    def set_mw_pulse(
+        self, pulse=None, mw_port=None, element=None, amplitude=None,
+        length=defaults.default_length, wave_function=None, frequency=0.0, gauss_sd=None, *,
+        fem_slot=None, controller=defaults.default_controller, wave_function_q=None,
+    ):
+        """Queue one MW pulse; amplitude is a fraction of full scale, IF in MHz."""
+        return self._service.exposed_set_mw_pulse(
+            pulse=pulse, mw_port=mw_port, element=element, amplitude=amplitude,
+            length=length, wave_function=_encode_samples(wave_function),
+            frequency=frequency, gauss_sd=gauss_sd, fem_slot=fem_slot,
+            controller=controller, wave_function_q=_encode_samples(wave_function_q),
+        )
+
+    def measure_mw_iq(
+        self, mw_port, mw_input, amplitude, length=1000, *, fem_slot, frequency=0.0,
+        pulse="const", gauss_sd=None, time_of_flight=28,
+        controller=defaults.default_controller, label="mw_iq", adc_trace=False,
+    ):
+        """Queue an MW readout; get_results()[label] holds I, Q (and adc_I/adc_Q)."""
+        return self._service.exposed_measure_mw_iq(
+            mw_port=mw_port, mw_input=mw_input, amplitude=amplitude, length=length,
+            fem_slot=fem_slot, frequency=frequency, pulse=pulse, gauss_sd=gauss_sd,
+            time_of_flight=time_of_flight, controller=controller, label=label,
+            adc_trace=adc_trace,
+        )
+
     def get_results(self, timeout=10):
-        """Fetch completed ADC/count streams as local dictionaries/lists."""
+        """Fetch completed ADC/count/MW I-Q streams as local dictionaries/lists."""
         return pickle.loads(self._service.exposed_get_results(timeout=timeout))
 
     def get_status(self):

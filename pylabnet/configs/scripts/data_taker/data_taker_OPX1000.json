@@ -1,0 +1,12 @@
+{
+    "servers":  [
+                    {
+                        "type":  "OPX1000",
+                        "config":  "OPX1000"
+                    }
+                ],
+    "script":  "C:\\Users\\hybri\\pylabnet\\pylabnet\\scripts\\data_center\\take_data.py",
+    "exp_path":  "C:\\Users\\hybri\\pylabnet\\pylabnet\\scripts\\test_scripts",
+    "save_path":  "C:\\Users\\hybri\\pylabnet\\pylabnet_data",
+    "auto_save":  false
+}

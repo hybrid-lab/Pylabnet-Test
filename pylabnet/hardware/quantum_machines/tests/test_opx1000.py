@@ -157,11 +157,36 @@ class DriverTests(unittest.TestCase):
         ):
             job = self.driver.execute(timeout=2)
         old_qm.close.assert_called_once_with()
-        manager.open_qm.assert_called_once_with(self.driver.config, close_other_machines=False)
+        manager.open_qm.assert_called_once_with(
+            OPX1000._claimed_config(self.driver.config), close_other_machines=False
+        )
+        claimed = manager.open_qm.call_args.args[0]["controllers"]["con1"]["fems"]
+        self.assertEqual(list(claimed), [3])
         job.wait_until.assert_called_once_with("Done", timeout=2)
         self.assertIs(self.driver.job, job)
         self.assertEqual(self.driver.stack, [])
         self.assertFalse(self.driver.adding_to_stack)
+
+    def test_job_claims_only_the_fems_its_elements_use(self):
+        self.driver.build_stack()
+        self.driver.set_ao_voltage(ao_channel=2, fem_slot=4)
+        self.driver.get_ai_voltage(1, length=1000, fem_slot=4)
+        full = deepcopy(self.driver.config)
+        claimed = OPX1000._claimed_config(self.driver.config)
+        self.assertEqual(self.driver.config, full)  # driver's own config untouched
+        fems = claimed["controllers"]["con1"]["fems"]
+        self.assertEqual(list(fems), [4])
+        self.assertEqual(fems[4], full["controllers"]["con1"]["fems"][4])
+        self.assertEqual(claimed["elements"], full["elements"])
+
+        self.driver.set_ao_voltage(ao_channel=1, fem_slot=3)
+        fems = OPX1000._claimed_config(self.driver.config)["controllers"]["con1"]["fems"]
+        self.assertEqual(sorted(fems), [3, 4])  # a job may use several modules
+
+    def test_claimed_config_rejects_jobs_without_ports(self):
+        self.driver.build_stack()
+        with self.assertRaisesRegex(ValueError, "nothing to claim"):
+            OPX1000._claimed_config(self.driver.config)
 
     def test_failed_submission_preserves_stack(self):
         self.driver.build_stack()
@@ -177,6 +202,7 @@ class DriverTests(unittest.TestCase):
         self.assertEqual(len(self.driver.stack), 1)
 
     def test_simulation_converts_duration_without_opening_qm(self):
+        self.driver.create_new_ao_elem(ao_channel=1)
         fake_qm = SimpleNamespace(SimulationConfig=Mock())
         manager = Mock()
         with patch.dict(sys.modules, {"qm": fake_qm}), patch.object(
@@ -186,7 +212,8 @@ class DriverTests(unittest.TestCase):
         fake_qm.SimulationConfig.assert_called_once_with(duration=1000)
         manager.open_qm.assert_not_called()
         manager.simulate.assert_called_once_with(
-            self.driver.config, self.program, fake_qm.SimulationConfig.return_value
+            OPX1000._claimed_config(self.driver.config), self.program,
+            fake_qm.SimulationConfig.return_value
         )
 
     def test_simulation_submission_consumes_stack_and_keeps_hardware_qm(self):

@@ -25,13 +25,27 @@ default_amplitude = 0.1  # V into a 50-ohm load
 input_offsets_v = {
 }
 
+# MW-FEM (slots 1/2) hardware limits, used only for validation. There are deliberately
+# NO default MW frequencies, powers or amplitudes: after build_stack(), a script must
+# call configure_mw_output()/configure_mw_input() for every MW port it uses, choosing
+# band, LO frequency and full-scale power for its own setup. Start at low power.
+mw_fem_slots = (1, 2)
+mw_bands_hz = {1: (50e6, 5.5e9), 2: (4.5e9, 7.5e9), 3: (6.5e9, 10.5e9)}  # output ranges
+mw_full_scale_power_dbm_range = (-11, 16)  # 1 dB steps; QOP 3.7+ allows up to 18
+mw_max_if_hz = 400e6  # each upconverter covers an ~800 MHz sub-band around its LO
+# Coupled port pairs must share a band, or be one band 1 and one band 3.
+# ("out", n) is analog output n, ("in", n) is analog input n.
+mw_coupled_ports = (
+    (("out", 1), ("in", 1)), (("out", 2), ("out", 3)), (("out", 4), ("out", 5)),
+    (("out", 6), ("out", 7)), (("out", 8), ("in", 2)),
+)
+
 
 def make_config():
     """Return a fresh, independent full QUA config for the installed modules."""
     fems = {
-        # Installed MW-FEMs are declared but have no configured/claimed ports.
-        # Future MW output needs band, full_scale_power_dbm, upconverters,
-        # and an element with MWInput, rather than LF singleInput.
+        # Installed MW-FEMs are declared with no ports. Ports are added per sequence
+        # by Driver.configure_mw_output()/configure_mw_input(); see limits above.
         1: {"type": "MW", "analog_outputs": {}},
         2: {"type": "MW", "analog_outputs": {}},
     }

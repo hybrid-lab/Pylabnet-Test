@@ -1,7 +1,8 @@
 # OPX1000 AO skeleton
 
 Supports direct-driver use and Pylabnet client/server integration for DataTaker.
-MW-FEM slots 1/2 are declared without ports. LF-FEM slots 3/4 expose AO ports
+MW-FEM slots 1/2 have no default port settings; see "MW-FEM output and readout"
+below. LF-FEM slots 3/4 expose AO ports
 1-8 at 1 GS/s, zero offset, amplified mode and pulse upsampling for DC pulses.
 
 Values are volts into 50 ohms: amplified permits [-2.5, 2.5) V, direct permits
@@ -42,8 +43,15 @@ Other clients' QMs are not closed; trim the default 16 ports when sharing.
 QOP runs on the controller; qm-qua is the PC package. Check compatibility first.
 Current qm-qua 1.4.1 needs Python 3.10-3.14. The repo venv has 1.2.2/Python 3.8;
 its dependencies are unchanged. LF acquisition and a dedicated finite pulse-train
-operation are available. General loops, digital output and MW output are not
-implemented. Validate QOP simulation before hardware execution.
+operation are available. MW output and I/Q readout are available but untested on
+hardware. General loops and digital output are not implemented. Validate QOP
+simulation before hardware execution.
+
+Each job claims only the FEMs its elements use (the QM is opened with a trimmed
+config), so a job on one module leaves the others free for other users' jobs. A
+job may still use several modules; it then claims all of them. Separate jobs on
+separate modules need separate drivers/servers (see
+scripts/test_scripts/opx1000_two_module_jobs.py).
 
 Run offline checks from the pylabnet package directory:
 `python -B -m unittest discover -s hardware/quantum_machines/tests -v`
@@ -176,3 +184,48 @@ References:
 - [Time tagging](https://docs.quantum-machines.co/latest/docs/Guides/features/#time-tagging)
 - [Operation timestamps](https://docs.quantum-machines.co/latest/docs/Guides/features/#timestamp-stream)
 - [LF input specifications](https://docs.quantum-machines.co/latest/docs/Hardware/OPX1000_hardware/#lf-fem)
+
+## MW-FEM output and readout
+
+UNTESTED ON HARDWARE. MW ports have NO default frequency, power or amplitude, by
+design. After build_stack(), configure every MW port the sequence uses; settings
+are cleared by the next build_stack(). Each port can be configured once per sequence.
+
+```python
+opx.build_stack()
+opx.configure_mw_output(1, fem_slot=1, band=2, upconverter_frequency=5e9,  # Hz
+                        full_scale_power_dbm=-11)                         # dBm
+opx.configure_mw_output(8, fem_slot=1, band=2, upconverter_frequency=5e9,
+                        full_scale_power_dbm=-11)
+opx.configure_mw_input(2, fem_slot=1, band=2, downconverter_frequency=5e9)
+drive = opx.set_mw_pulse("gauss", mw_port=1, fem_slot=1, amplitude=0.1,
+                         length=100, frequency=50)  # IF in MHz
+opx.align()
+opx.measure_mw_iq(8, 2, fem_slot=1, amplitude=0.05, length=1000, frequency=50,
+                  adc_trace=True, label="mw_iq")
+opx.execute(simulate=True, duration=4000)  # simulate first
+# After a hardware run: opx.get_results()["mw_iq"] -> I, Q (and adc_I, adc_Q)
+```
+
+Units differ from LF:
+- amplitude is a FRACTION OF FULL SCALE (|I + jQ| < 1), not volts. Full scale is
+  set per port by full_scale_power_dbm (-11..16 dBm, 1 dB steps); 10 dBm full
+  scale is 1 V peak into 50 ohms. Start at -11 dBm and low amplitude, and check
+  on a spectrum analyzer before connecting anything sensitive.
+- upconverter_frequency/downconverter_frequency (the LOs) are Hz; frequency is
+  the IF in MHz, limited to +/-400 MHz, and LO + IF must stay inside the band.
+- Bands: 1 = 50 MHz-5.5 GHz, 2 = 4.5-7.5 GHz, 3 = 6.5-10.5 GHz.
+
+Hardware rules enforced: coupled ports (Out1/In1, Out2/Out3, Out4/Out5, Out6/Out7,
+Out8/In2) share a band or are bands 1 and 3; the two inputs' downconverter
+frequencies differ by >=10 MHz. QM recommends Out1 with In2 or Out8 with In1 for
+readout. Readout uses dual demodulation into I and Q (cos/sin weights over the
+whole pulse); set the input LO equal to the readout output LO so the returned
+tone lands at the IF. I/Q are demodulated units, not calibrated volts; the raw
+ADC trace is complex and returned as adc_I/adc_Q. time_of_flight (default 28 ns)
+must be measured for the real cabling. Only upconverter 1 per port is used.
+
+Methods (driver and client): configure_mw_output(), configure_mw_input(),
+create_new_mw_elem(), set_mw_pulse(), measure_mw_iq(). Limits live in
+OPX1000Config.py (mw_bands_hz, mw_full_scale_power_dbm_range, mw_max_if_hz).
+Restart the OPX1000 device server after updating, so it loads the new methods.
