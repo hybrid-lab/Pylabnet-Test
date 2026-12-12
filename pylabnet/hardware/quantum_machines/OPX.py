@@ -5,6 +5,10 @@ inputs 1-2. Each set_/play_/get_ call creates a QUA element for its channel and
 either runs a one-off program at once, or, between build_stack() and execute(),
 is recorded on a stack that execute() turns into a single QUA program.
 """
+import hashlib
+import json
+import math
+import threading
 import time
 import warnings
 from collections import defaultdict
@@ -45,6 +49,15 @@ class Driver:
         self._current_stack = [self.stack]  # where _append() writes
         self._if_stack = []                # open IF nodes for else_()
         self.simulating = False
+
+        # The sequence viewer's OPX record and the last job; request threads read them while execute() writes.
+        self._lock = threading.Lock()
+        self._record = None
+        self._job = None
+
+    def _open_qm(self):
+        """Open a quantum machine for `config` without closing other programs' machines on the shared OPX1000."""
+        return self.qmm.open_qm(config, close_other_machines=False)
 
     def _check_opx1000(self):
         """Refuse anything but an OPX1000 with an LF-FEM in the configured slot."""
@@ -113,7 +126,7 @@ class Driver:
             if simulate:
                 self._simulate(set_voltage)
             else:
-                self.qmm.open_qm(config).execute(set_voltage)
+                self._open_qm().execute(set_voltage)
         else:
             # Stack node: ["play", element, pulse, infinite (not used by _emit_stack), simulate]
             self._append(["play", element, pulse, True, simulate])
@@ -143,7 +156,7 @@ class Driver:
             if simulate:
                 self._simulate(play_voltage)
             else:
-                self.qmm.open_qm(config).execute(play_voltage)
+                self._open_qm().execute(play_voltage)
         else:
             self._append(["play", element, pulse, True, simulate])
 
@@ -173,7 +186,7 @@ class Driver:
             if simulate:
                 self._simulate(set_voltage)
             else:
-                self.qmm.open_qm(config).execute(set_voltage)
+                self._open_qm().execute(set_voltage)
         else:
             self._append(["play", element, pulse, False, simulate])
 
@@ -211,7 +224,7 @@ class Driver:
                     trace = adc_stream.input1() if ai_channel == 1 else adc_stream.input2()
                     trace.with_timestamps().save('raw_adc')
 
-            res = self.qmm.open_qm(config).execute(get_voltage).result_handles
+            res = self._open_qm().execute(get_voltage).result_handles
             res.wait_for_all_values()
             raw = res.get("raw_adc").fetch_all()
 
@@ -308,6 +321,8 @@ class Driver:
                             # Variables (like I0) are saved simply
                             s.save_all(label)
 
+        self._store_record(self.stack)
+
         # Clear stack
         self.stack = []
 
@@ -317,7 +332,10 @@ class Driver:
         if self.simulating:
             self._simulate(curr_prog)
         elif measuring_flag["value"]:
-            res = self.qmm.open_qm(config).execute(curr_prog).result_handles
+            job = self._open_qm().execute(curr_prog)
+            with self._lock:
+                self._job = job
+            res = job.result_handles
             res.wait_for_all_values()
 
             out = {}
@@ -362,13 +380,120 @@ class Driver:
         else:
             self.log.info(f"Time OPX compilation local done {time.perf_counter_ns()}")
 
-            job = self.qmm.open_qm(config).execute(curr_prog)
+            job = self._open_qm().execute(curr_prog)
+            with self._lock:
+                self._job = job
             self.log.info(f"Time OPX job submitted to hardware {time.perf_counter_ns()}")
 
             if wait:
                 job.wait_until("Done", timeout=timeout)
 
             return job
+
+    # -----------------------------------------------------------------
+    # Sequence record (spec section 6) and job status, for the sequence viewer
+    # -----------------------------------------------------------------
+    def _store_record(self, stack):
+        """Keep the record of `stack`; a failure is logged and never stops execute()."""
+        try:
+            record = self._build_record(stack)
+            with self._lock:
+                self._record = record
+        except Exception as e:
+            self.log.warn(f"Could not build the OPX sequence record: {e}")
+
+    def _build_record(self, stack):
+        """The stack as a tree with durations in ns, plus the elements it uses and the clock rate."""
+        used = set()
+        _collect_elements(stack, used)
+        elements = {}
+        for name in sorted(used):
+            cfg = config["elements"][name]
+            kind = "do" if "digitalInputs" in cfg else "ao" if "singleInput" in cfg else "ai"
+            port = cfg["digitalInputs"]["activate"]["port"] if kind == "do" else (
+                cfg["singleInput"]["port"] if kind == "ao" else cfg["outputs"]["out1"])
+            elements[name] = {"kind": kind, "port": port[-1]}
+        program, _ = self._record_nodes(stack, list(elements))
+        record = {
+            "source": "opx",
+            "submitted_at": time.time(),
+            "elements": elements,
+            "program": program,
+            "clock_rate_hz": _clock_rate(program, elements),
+        }
+        record["id"] = hashlib.sha1(json.dumps([elements, program], sort_keys=True, default=str).encode()).hexdigest()[:12]
+        return record
+
+    def _record_nodes(self, stack, all_elements):
+        """Record nodes for `stack`, and the time each element is busy (ns), None if anything is not static."""
+        nodes = []
+        busy = defaultdict(int)
+        static = True
+        for op in stack:
+            kind = op[0]
+            node, spent = None, {}
+            if kind in ("play", "measure", "measure_demod", "measure_demod_iq"):
+                element = op[1]
+                pulse = op[2] if kind == "play" else "readout"
+                length = config["pulses"][config["elements"][element]["operations"][pulse]]["length"]
+                node = {"op": "play" if kind == "play" else "measure", "element": element, "duration_ns": length}
+                if kind == "play":
+                    node["pulse"] = pulse
+                spent = {element: length}
+            elif kind == "wait":
+                # delay() stores 4 ns clock cycles; no elements means every element
+                ns = op[1] * 4
+                node = {"op": "wait", "elements": list(op[2] or all_elements), "duration_ns": ns}
+                spent = {e: ns for e in node["elements"]}
+            elif kind == "align":
+                node = {"op": "align", "elements": list(op[1] or all_elements)}
+                latest = max([busy[e] for e in node["elements"]], default=0)
+                spent = {e: latest - busy[e] for e in node["elements"]}
+            elif kind == "update_freq":
+                node = {"op": "update_freq", "element": op[1]}
+            elif kind == "for":
+                _, var_name, start, stop, step, body = op
+                body_nodes, body_busy = self._record_nodes(body, all_elements)
+                count = max(0, math.ceil((stop - start) / step)) if all(isinstance(v, (int, float)) for v in (start, stop, step)) and step else None
+                node = {"op": "for", "var": var_name, "count": count, "body": body_nodes,
+                        "body_ns": max(body_busy.values(), default=0) if body_busy is not None else None}
+                if body_busy is None or count is None:
+                    node["static"] = False
+                else:
+                    spent = {e: count * t for e, t in body_busy.items()}
+            elif kind.startswith("if_"):
+                node = {"op": "if", "var": op[1], "threshold": op[2], "static": False,
+                        "then": self._record_nodes(op[3], all_elements)[0],
+                        "else": self._record_nodes(op[4], all_elements)[0]}
+            elif kind == "while":
+                node = {"op": "while", "var": op[1], "static": False, "body_ns": None,
+                        "body": self._record_nodes(op[4], all_elements)[0]}
+            if node is None:
+                continue
+            nodes.append(node)
+            static = static and node.get("static", True)
+            for e, t in spent.items():
+                busy[e] += t
+        return nodes, (busy if static else None)
+
+    def get_sequence_record(self, since_id=None):
+        """The record of the last execute(), or None if there is none or its id is `since_id`."""
+        with self._lock:
+            record = self._record
+        return None if record is None or record["id"] == since_id else record
+
+    def get_job_status(self):
+        """{"id", "running", "status"} of the last job; status is "none" if there is no job."""
+        with self._lock:
+            job = self._job
+        if job is None:
+            return {"id": None, "running": False, "status": "none"}
+        try:
+            status = str(job.status)
+        except Exception as e:
+            self.log.warn(f"Could not read the OPX job status: {e}")
+            status = "unknown"
+        return {"id": getattr(job, "id", None), "running": status == "running", "status": status}
 
     def _emit_stack(self, stack, streams, measuring_flag, measure_counter):
         """Recursively emit QUA code."""
@@ -769,7 +894,7 @@ class Driver:
                     wait(cycles, *elements)
                 else:
                     wait(cycles)
-            self.qmm.open_qm(config).execute(wait_prog)
+            self._open_qm().execute(wait_prog)
         else:
             self._append(["wait", cycles, elements])
 
@@ -793,6 +918,37 @@ class Driver:
         if not self.adding_to_stack:
             raise RuntimeError("measure_demod_iq must be inside build_stack/execute")
         self._append(["measure_demod_iq", element, var_I, var_Q])
+
+
+def _collect_elements(stack, used):
+    """Add the names of all elements the stack touches to `used`."""
+    for op in stack:
+        kind = op[0]
+        if kind in ("play", "measure", "measure_demod", "measure_demod_iq", "update_freq"):
+            used.add(op[1])
+        elif kind in ("wait", "align"):
+            used.update(op[2] if kind == "wait" else op[1] or [])
+        elif kind.startswith("if_"):
+            _collect_elements(op[3], used)
+            _collect_elements(op[4], used)
+        elif kind in ("for", "while"):
+            _collect_elements(op[-1], used)
+
+
+def _clock_rate(nodes, elements):
+    """1e9 / body_ns of the first for-loop that only plays one DO element and waits on it, else None."""
+    for node in nodes:
+        if node["op"] == "for" and node["body_ns"]:
+            body = node["body"]
+            plays = {n["element"] for n in body if n["op"] == "play"}
+            if (len(plays) == 1 and elements[next(iter(plays))]["kind"] == "do"
+                    and all(n["op"] in ("play", "wait") and set(n.get("elements", plays)) == plays for n in body)):
+                return 1e9 / node["body_ns"]
+        for key in ("body", "then", "else"):
+            rate = _clock_rate(node.get(key, []), elements)
+            if rate:
+                return rate
+    return None
 
 
 class _IfContext:

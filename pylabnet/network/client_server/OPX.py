@@ -168,6 +168,12 @@ class Service(ServiceBase):
     def exposed_while_(self, var_name, operator, threshold):
         return self._module.while_(var_name, operator, threshold)
 
+    def exposed_get_sequence_record(self, since_id=None):
+        return self._module.get_sequence_record(since_id=since_id)
+
+    def exposed_get_job_status(self):
+        return self._module.get_job_status()
+
 
 class Client(ClientBase):
 
@@ -357,3 +363,9 @@ class Client(ClientBase):
 
     def while_(self, var_name, operator, threshold):
         return self._service.exposed_while_(var_name, operator, threshold)
+
+    def get_sequence_record(self, since_id=None):
+        return self._service.exposed_get_sequence_record(since_id=since_id)
+
+    def get_job_status(self):
+        return self._service.exposed_get_job_status()
