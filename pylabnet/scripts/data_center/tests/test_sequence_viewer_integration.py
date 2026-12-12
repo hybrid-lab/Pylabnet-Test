@@ -10,7 +10,7 @@ Run from the repository root:
 Times are real: the drivers stamp with time.time(), so the fake card's generated samples,
 the sequence counter and the AI monitor all advance with the wall clock.
 
-Tests marked expectedFailure pin mismatches found in review; each says what it shows.
+Tests named for review findings pin their fixes; each says what it guards.
 """
 
 import importlib
@@ -46,16 +46,13 @@ app = QtWidgets.QApplication.instance() or QtWidgets.QApplication(sys.argv[:1])
 # As GenericServer / ClientBase configure rpyc
 RPYC_CONFIG = {'allow_public_attrs': True, 'sync_request_timeout': 300}
 
-# The format atoms_circuits_lib/channels.py really has (branch nancy): scales keyed by
-# (device, line), each (units per V, unit); the AI monitor at 2 A/V, the setpoint at 1 A/V
-REAL_FORMAT_CHANNELS = SimpleNamespace(
-    NI_AI_DEVICE='PXI1Slot2', NI_AO_DEVICE='PXI1Slot6',
-    MOT_VCO_AO='ao0', MOT_COIL_1_AO='ao4', MOT_COIL_2_AO='ao5', MOT_AOM_TTL='dio1',
-    MOT_COIL_1_MONITOR_AI='ai0', MOT_COIL_2_MONITOR_AI='ai1',
-    COIL_MONITORS={'ao4': 'ai0', 'ao5': 'ai1'},
+# FAKE_CHANNELS with the scales of the lab (atoms_circuits_lib/channels.py): the AI monitor
+# at 2 A/V, the setpoint at 1 A/V, so a monitor scaled with its setpoint's entry shows
+REAL_FORMAT_CHANNELS = SimpleNamespace(**dict(
+    vars(FAKE_CHANNELS),
     CHANNEL_SCALES={('PXI1Slot6', 'ao4'): (1.0, 'A'), ('PXI1Slot6', 'ao5'): (1.0, 'A'),
                     ('PXI1Slot2', 'ai0'): (2.0, 'A'), ('PXI1Slot2', 'ai1'): (2.0, 'A')},
-)
+))
 
 
 # -----------------------------
@@ -342,16 +339,14 @@ class PatternTests(_Rig):
         self.run_recorder(0.2)
         self.assertFalse(self.recorder.snapshot()['shots'][-1]['active'])
 
-    @unittest.expectedFailure
     def test_one_pattern_pass_is_one_shot(self):
-        """ FINDING: _feed_position runs per client and treats each client's answer as the
-        whole truth. With several NI clients (every MOT DataTaker config has three), a card
-        without a pattern marks the shot inactive and the next card with one starts a new
-        shot; two cards with patterns (different ids) alternate. A single 0.6 s pass of
-        one pattern becomes dozens of shots. """
+        """ Review finding: shots were decided per client, so with several NI clients (every
+        MOT DataTaker config has three) a card without a pattern ended the shot and the next
+        card with one started a new one; a 0.6 s pass became dozens of shots. """
         self.arm_patterns()
         self.run_recorder(0.6)
-        self.assertLessEqual(len([s for s in self.recorder._shots if s.kind == 'pattern']), 2)
+        self.assertEqual([(s.index, s.kind) for s in self.recorder._shots], [(0, 'pattern')])
+        self.assertTrue(self.recorder._shots[0].active)
 
 
 # -----------------------------
@@ -365,11 +360,14 @@ class _StepRig(_Rig):
         t0 = self.start_step_clock()
         done = self.step_shot(t0, STEP_WRITES)
         time.sleep(0.3)
-        # Events are read every SLOW_PERIOD (0.25 s): wait until the recorder has them all
-        deadline = time.time() + 3.0
-        while len(self.recorder._events) < len(done) and time.time() < deadline:
-            time.sleep(0.05)
+        self.wait_for_events(len(done))
         return t0, done
+
+    def wait_for_events(self, n):
+        """ Events are read every SLOW_PERIOD (0.25 s): wait until the recorder has n """
+        deadline = time.time() + 3.0
+        while len(self.recorder._events) < n and time.time() < deadline:
+            time.sleep(0.05)
 
 
 class StepTests(_StepRig):
@@ -384,13 +382,14 @@ class StepTests(_StepRig):
         step = [s for s in snap['shots'] if s['kind'] == 'step']
         self.assertTrue(step)
         current = step[-1]['index']
-        # Within about one position poll (the shot fragmenting, see test_second_shot_previews_first,
-        # leaves it inactive between polls, so the cursor is not extrapolated)
-        self.assertAlmostEqual(snap['cursor'], time.time() - t0, delta=0.12)
+        # One shot for the whole clock run, its cursor extrapolated between polls
+        self.assertEqual([s['index'] for s in step], [0])
+        self.assertTrue(step[-1]['active'])
+        self.assertAlmostEqual(snap['cursor'], time.time() - t0, delta=0.03)
 
-        # Every write lands in the current shot at the sequence time it was made. (The
-        # recorder appends events per client as it polls, so they are in poll order.)
-        events = sorted((e for e in snap['events'] if e[0] == current), key=lambda e: e[1])
+        # Every write lands in the current shot at the sequence time it was made, in time order
+        events = [e for e in snap['events'] if e[0] == current]
+        self.assertEqual([e[1] for e in events], sorted(e[1] for e in events))
         self.assertEqual(len(events), len(done))
         for (t, device, line, value), (_, t_seen, dev_seen, line_seen, value_seen) in zip(done, events):
             self.assertEqual((dev_seen, line_seen, value_seen), (device, line, value))
@@ -418,20 +417,18 @@ class StepTests(_StepRig):
         self.assertEqual(meta['ao0'][:2], ('MOT VCO', 'V'))
         self.assertEqual(meta['dio1'][2], True)
 
-    @unittest.expectedFailure
     def test_second_shot_previews_first(self):
         """ Clock stopped and started again (SequenceClock.stop() / start()): the previous
-        shot should stay as a faint preview (spec section 1).
-        FINDING: same cause as test_one_pattern_pass_is_one_shot. The cards without a counter
-        mark the step shot inactive on every poll round, so each round starts a new shot of one
-        (t_pc, count) pair; the "previous shot" is the previous 50 ms fragment, which holds no
-        writes, and the real previous shot is never shown. """
-        t0, _ = self.run_step_shot()
+        shot stays as a faint preview (spec section 1). Review finding, as
+        test_one_pattern_pass_is_one_shot: the step shot fragmented into one per poll round,
+        so the "previous shot" was the previous 50 ms, without writes. """
+        t0, done = self.run_step_shot()
         self.clients[AI].close_timed_counter('sequence_clock')
         time.sleep(0.3)
         t1 = self.start_step_clock()
-        self.step_shot(t1, STEP_WRITES[:1])
+        done += self.step_shot(t1, STEP_WRITES[:1])
         time.sleep(0.2)
+        self.wait_for_events(len(done))
         traces, _ = SequenceViewer(self.recorder)._traces(self.recorder.snapshot())
         self.assertIn('now', traces['ao4'])
         self.assertIn('prev', traces['ao4'])
@@ -447,24 +444,27 @@ class StepTests(_StepRig):
         self.assertFalse(ni_fakes.FakeTask.ai_overlap)
         self.assertEqual(set(self.clients[AI].read_monitor()), {'ai0', 'ai1'})
         with self.recorder._lock:
-            t = self.recorder._monitor.view()[0].copy()
+            t = self.recorder._monitor.recent.view()[0]
         self.assertTrue(np.all(np.diff(t) > 0))
         # Running again after the pause
         self.assertFalse(np.isnan(self.clients[AI].get_monitor_data(0)['data'][:, -20:]).any())
 
-    @unittest.expectedFailure
     def test_coil_write_without_sequence_clock_is_shown(self):
-        """ FINDING: mot_coils.py says "the sequence viewer shows the whole rise", but it runs
-        no SequenceClock and no pattern. The recorder records the writes and the monitor, yet
-        snapshot() only places them inside shots, so the viewer draws nothing at all. """
+        """ mot_coils.py runs no SequenceClock and no pattern. Review finding: snapshot() only
+        placed writes and monitor inside shots, so the viewer drew nothing. Now they are on a
+        free-running time axis from the start of Run (spec section 7). """
         self.clients[AI].start_monitor(['ai0', 'ai1'])
         self.recorder.start()
         time.sleep(0.2)
         self.clients[AO].write_static(ao={'ao4': 0.2, 'ao5': 0.2})
         time.sleep(0.5)
         self.assertEqual(len(self.recorder._events), 2)
-        traces, _ = SequenceViewer(self.recorder)._traces(self.recorder.snapshot())
-        self.assertIn('ao4', traces)
+        snap = self.recorder.snapshot()
+        self.assertEqual([s['kind'] for s in snap['shots']], ['free'])
+        traces, _ = SequenceViewer(self.recorder)._traces(snap)
+        self.assertAlmostEqual(float(np.max(traces['ao4']['now'][1])), 0.2 * 10.0)
+        self.assertIn('monitor', traces['ao4'])
+        self.assertAlmostEqual(float(traces['ao4']['now'][0][0]), 0.2, delta=0.05)
 
 
 class RealChannelsFormatTests(_StepRig):
@@ -472,15 +472,14 @@ class RealChannelsFormatTests(_StepRig):
 
     channels_module = REAL_FORMAT_CHANNELS
 
-    @unittest.expectedFailure
     def test_events_monitor_and_coil_rows(self):
-        """ FINDING: CHANNEL_SCALES in channels.py is {(device, line): (units per V, unit)}, the
-        viewer looks up scales.get(line) and multiplies by it. No row is ever scaled: the coil
-        setpoints show in V, and the monitor (2 A/V) sits in the setpoint's row (1 A/V) at half
-        the height of the setpoint it reads back. """
+        """ Review finding: the viewer looked scales up by line alone, so with the real
+        {(device, line): (units per V, unit)} no row was scaled. The setpoint is scaled with
+        its entry (1 A/V), the monitor with its own (2 A/V), both in the setpoint's row. """
         t0, _ = self.run_step_shot()
         traces, meta = SequenceViewer(self.recorder)._traces(self.recorder.snapshot())
         self.assertEqual(meta['ao4'][1], 'A')
+        self.assertAlmostEqual(float(np.max(traces['ao4']['now'][1])), 0.2 * 1.0)
         np.testing.assert_allclose(np.nanmean(traces['ao4']['monitor'][1]), 0.45 * 2.0)
 
 
@@ -544,22 +543,28 @@ class SaveTests(_StepRig):
         np.testing.assert_allclose(np.nanmean(monitor['data'], axis=1), [0.45, 1.45])
 
     def test_opx_record_saved_as_json(self):
-        """ FINDING: the OPX Service returns its record as a plain dict, so over rpyc the
-        recorder holds a netref (the NI Service pickles). Saved meta gets the nested
-        'elements' / 'program' as their str() (json default), not as JSON. """
+        """ Review finding: the OPX Service returned its record as a plain dict, so over rpyc
+        the recorder held a netref and saved meta got 'elements' / 'program' as their str().
+        It pickles now, as the NI Service does: the recorder holds plain data. """
         self.run_step_shot()
         with tempfile.TemporaryDirectory() as folder:
             records, _, _ = self.read_back(self.recorder.save(folder))
+        self.assertIs(type(self.recorder.snapshot()['opx']['record']), dict)
         meta = records[self.opx.get_sequence_record()['id']][1]
         self.assertIsInstance(meta['elements'], dict)
         self.assertIsInstance(meta['program'], list)
 
     def test_save_after_stop(self):
-        """ FINDING: DataTaker stops the recorder at Stop (closing its connections) and saves
-        at Save. The OPX record is a netref on a closed connection by then: save() raises on
-        it, before events.json and monitor.npz are written. """
+        """ DataTaker stops the recorder at Stop (closing its connections) and saves at Save.
+        Review finding: the OPX record was a netref on a closed connection by then, and
+        save() raised on it. Nothing the recorder holds may need its connections: the
+        viewer (GUI thread) redraws from it without any network call. """
         self.run_step_shot()
         self.recorder.stop()
+        viewer = SequenceViewer(self.recorder)
+        viewer.update_view()
+        self.assertIn('OPX', viewer.plots)
+        viewer.close()
         with tempfile.TemporaryDirectory() as folder:
             records, events, monitor = self.read_back(self.recorder.save(folder))
         self.assertTrue(events)

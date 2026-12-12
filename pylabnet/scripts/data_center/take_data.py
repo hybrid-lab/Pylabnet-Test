@@ -348,6 +348,9 @@ class DataTaker:
         recorder.start()
         if self.sequence_viewer is None or not self.sequence_viewer.isVisible():
             self.sequence_viewer = SequenceViewer(recorder)
+        else:
+            # Still open from an earlier run: Configure may have made a new recorder since
+            self.sequence_viewer.set_recorder(recorder)
         self.sequence_viewer.show()
 
     def sync_notes(self):
