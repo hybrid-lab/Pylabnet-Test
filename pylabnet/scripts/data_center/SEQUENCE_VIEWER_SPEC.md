@@ -108,11 +108,11 @@ returns at once (currents will be changed during scripts).
 set_coil_current(ao_card, current_a, log=None)   # both coils to current_a now; 0 = off
 coils_off(ao_card, log=None)                     # = set_coil_current(ao_card, 0)
 coil_currents(ai_card)                           # {MOT_COIL_1_AO: amps, ...} via read_monitor()
-any_coil_on(ai_card, threshold_a=0.02)           # measured, not assumed
 check_coils(ai_card, setpoint_a, log)            # logs measured vs setpoint; False if off by > 5 %
 ```
 
-`coil_currents` starts the monitor (`ai_card.start_monitor(list(COIL_MONITORS.values()))`)
+Scripts switch the coils off at the start unconditionally (`coils_off`), not after
+asking the monitor. `coil_currents` starts the monitor (`ai_card.start_monitor(list(COIL_MONITORS.values()))`)
 if needed. The coil current stays a DataTaker setting in each script (`coil_current_a`).
 The Rigol (`MOT_COIL_SUPPLY`) is gone from scripts, `NEEDED` lists and DataTaker configs.
 
