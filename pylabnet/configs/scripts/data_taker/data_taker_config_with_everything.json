@@ -18,7 +18,7 @@
                     }
                 ],
     "script":  "C:\\Users\\hybri\\Documents\\pylabnet\\pylabnet\\pylabnet\\scripts\\data_center\\take_data.py",
-    "exp_path":  "C:\\Users\\hybri\\pylabnet\\pylabnet\\scripts\\test_scripts",
-    "save_path":  "C:\\Users\\hybri\\pylabnet\\pylabnet_data",
+    "exp_path":  "C:\\Users\\hybri\\Documents\\pylabnet\\pylabnet\\pylabnet\\scripts\\test_scripts",
+    "save_path":  "C:\\Data\\Datataker",
     "auto_save":  "False"
 }
