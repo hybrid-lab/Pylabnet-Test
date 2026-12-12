@@ -7,10 +7,13 @@ import sys
 import tempfile
 import time
 import unittest
+from types import SimpleNamespace
+from unittest import mock
 
 import numpy as np
 from PyQt5 import QtWidgets
 
+from pylabnet.scripts.data_center import sequence_viewer
 from pylabnet.scripts.data_center.sequence_viewer import (
     ChannelInfo, SequenceRecorder, SequenceViewer, Shot, stairs)
 from pylabnet.scripts.data_center.tests.fake_sequence_clients import (
@@ -28,14 +31,19 @@ class Clock:
         return self.t
 
 
-def make_recorder(with_opx=True):
+def make_recorder(with_opx=True, more_cards=0):
+    """ more_cards: further NI clients after the first, with no pattern and no counter
+    unless a test gives them one (recorder.more_cards holds their servers) """
     clock = Clock()
     ni = FakeNIServer(clock=clock)
     clients = {'ni': make_client(FakeNIClient, ni)}
+    more = [FakeNIServer(clock=clock) for _ in range(more_cards)]
+    clients.update({f'ni{k + 2}': make_client(FakeNIClient, server) for k, server in enumerate(more)})
     if with_opx:
         clients['opx'] = make_client(FakeOPXClient, FakeOPXServer())
     recorder = SequenceRecorder(clients, channels=ChannelInfo(FAKE_CHANNELS))
     recorder._sources = recorder._connect()
+    recorder.more_cards = more
     return recorder, ni, clock
 
 
@@ -58,6 +66,9 @@ class ShotTests(unittest.TestCase):
         shot = Shot(0, 'pattern', 1000.0, {'id': 'x', 'n_samples': 2000, 'sample_rate': 1000.0, 'regeneration': True})
         shot.t_pc, shot.position = [T0 + 1], [1000]
         self.assertAlmostEqual(shot.cursor(T0 + 5.5), 1.5, places=6)
+        # Ended (finalize): the last position, still within the buffer
+        shot.position, shot.active = [4500], False
+        self.assertAlmostEqual(shot.cursor(T0 + 99), 0.5, places=6)
 
 
 class RecorderTests(unittest.TestCase):
@@ -85,7 +96,8 @@ class RecorderTests(unittest.TestCase):
         ni.start_counter()
         advance(recorder, clock, 0.1)
         snap = recorder.snapshot()
-        self.assertEqual(len(recorder._shots), 3)
+        # Three shots so far; the recorder keeps only the two it draws
+        self.assertEqual([s.index for s in recorder._shots], [1, 2])
         # Only the newest two shots are drawn; each write lands 0.2 s into its shot
         self.assertEqual([e[0] for e in snap['events']], [1])
         self.assertAlmostEqual(snap['events'][0][1], 0.2, delta=0.03)
@@ -103,6 +115,97 @@ class RecorderTests(unittest.TestCase):
         ni.start_counter()
         advance(recorder, clock, 0.1)
         self.assertEqual(len(recorder._shots), 2)
+
+    def test_cards_without_sequence_do_not_split_shots(self):
+        """ Three NI clients as in the MOT configs: the ones with no counter or pattern say
+        nothing about the shot the first one plays """
+        recorder, ni, clock = make_recorder(more_cards=2)
+        ni.start_counter()
+        advance(recorder, clock, 0.5)
+        ni.arm(demo_pattern(seconds=1.0))
+        advance(recorder, clock, 0.5)
+        self.assertEqual([(s.index, s.kind) for s in recorder._shots], [(0, 'step'), (1, 'pattern')])
+        self.assertEqual(len(recorder._shots[0].position), 20)
+
+    def test_unknown_samples_generated(self):
+        """ The driver reports samples_generated None when its DAQmx read fails: that poll
+        says nothing, the shot goes on """
+        recorder, ni, clock = make_recorder()
+        ni.arm(demo_pattern(seconds=1.0))
+        advance(recorder, clock, 0.2)
+        client = recorder._sources[0].client
+        read = client.get_output_position
+
+        def failed_read():
+            pos = read()
+            pos['pattern'].update(samples_generated=None, running=False)
+            return pos
+        client.get_output_position = failed_read
+        advance(recorder, clock, 0.1)
+        del client.get_output_position
+        advance(recorder, clock, 0.2)
+        self.assertEqual(len(recorder._shots), 1)
+        self.assertTrue(recorder._shots[0].active)
+        self.assertNotIn(None, recorder._shots[0].position)
+
+    def test_events_merged_by_time(self):
+        """ The second card's write is older than the first card's but is polled after it """
+        recorder, ni, clock = make_recorder(more_cards=1)
+        other = recorder.more_cards[0]
+        ni.start_counter()
+        advance(recorder, clock, 0.2)
+        other.write('dio1', 1, device='PXI1Slot4')
+        clock.t += 0.01
+        ni.write('ao4', 0.5)
+        advance(recorder, clock, 0.1)
+        self.assertEqual([e['channel'] for e in recorder._events], ['dio1', 'ao4'])
+        self.assertEqual([e[3] for e in recorder.snapshot()['events']], ['dio1', 'ao4'])
+
+    def test_monitor_memory_bounded(self):
+        """ Full rate for the last MONITOR_RECENT_S, the whole run averaged; save writes both """
+        recorder, ni, clock = make_recorder()
+        with mock.patch.object(sequence_viewer, 'MONITOR_RECENT_S', 1.0):
+            ni.write('ao4', 0.5)
+            clock.t += 0.01
+            ni.start_monitor(['ai0', 'ai1'])
+            ni.start_counter()
+            advance(recorder, clock, 3.0, step=0.1)
+        recent = recorder._monitor.recent.view()
+        self.assertEqual(recent.shape[1], 1000)
+        self.assertAlmostEqual(recent[0, -1] - recent[0, 0], 0.999, places=6)
+        averaged = recorder._monitor.averaged.view()
+        self.assertIn(averaged.shape[1], (29, 30))      # 3 s of means at 1 kHz, give or take one
+        np.testing.assert_allclose(averaged[1], 0.5)
+        # The shot started before the full-rate history: its start comes from the averages
+        _, t, data = recorder.snapshot()['monitor']['segments'][-1]
+        self.assertLess(t[0], 0.1)
+        self.assertTrue(np.all(np.diff(t) > 0))
+        with tempfile.TemporaryDirectory() as folder:
+            with np.load(os.path.join(recorder.save(folder), 'monitor.npz')) as z:
+                self.assertEqual(z['data'].shape, (2, 1000))
+                np.testing.assert_array_equal(z['averaged_data'], averaged[1:])
+                np.testing.assert_array_equal(z['averaged_t_pc'], averaged[0])
+                self.assertEqual(float(z['averaged_rate_hz']), 10.0)
+
+    def test_free_running_without_clock(self):
+        """ No sequence clock and no pattern (mot_coils.py): time runs from the start of Run """
+        recorder, ni, clock = make_recorder()
+        with mock.patch.object(sequence_viewer, 'time', SimpleNamespace(time=clock)):
+            recorder._clear()           # as start() does at Run
+            ni.start_monitor(['ai0'])
+            advance(recorder, clock, 0.2)
+            ni.write('ao4', 0.3)
+            advance(recorder, clock, 0.3)
+            snap = recorder.snapshot()
+        self.assertEqual([s['kind'] for s in snap['shots']], ['free'])
+        self.assertAlmostEqual(snap['cursor'], 0.5, delta=1e-5)
+        self.assertEqual(len(snap['events']), 1)
+        self.assertAlmostEqual(snap['events'][0][1], 0.2, delta=1e-5)
+        viewer = SequenceViewer(recorder)
+        traces, _ = viewer._traces(snap)
+        viewer.close()
+        self.assertAlmostEqual(float(traces['ao4']['now'][1].max()), 3.0)
+        self.assertAlmostEqual(float(traces['ao4']['monitor'][1].max()), 3.0)
 
     def test_fitted_rate_without_opx_record(self):
         recorder, ni, clock = make_recorder(with_opx=False)
@@ -156,6 +259,8 @@ class RecorderTests(unittest.TestCase):
                 self.assertEqual(z['data'].shape[1], len(z['t_pc']))
                 self.assertEqual(list(z['channels']), ['ai0', 'ai1'])
                 self.assertEqual(float(z['rate_hz']), 1000.0)
+                self.assertEqual(z['averaged_data'].shape[0], 2)
+                self.assertEqual(float(z['averaged_rate_hz']), sequence_viewer.MONITOR_AVERAGED_HZ)
 
     def test_save_nothing_recorded(self):
         recorder, ni, clock = make_recorder()
@@ -185,7 +290,9 @@ class ChannelInfoTests(unittest.TestCase):
         self.assertEqual(info.label(info.key('PXI1Slot4', 'dio1')), 'REPUMP')
         self.assertEqual(info.label(info.key('PXI1Slot6', 'ao9')), 'PXI1Slot6/ao9')
         self.assertEqual(info.monitor_key('ai1'), 'ao5')
-        self.assertEqual(info.scales['ao4'], 10.0)
+        self.assertEqual(info.scale('PXI1Slot6', 'ao4'), (10.0, 'A'))
+        self.assertIsNone(info.scale('PXI1Slot2', 'ao4'))      # line names repeat across cards
+        self.assertEqual(info.monitor_scale('ai1'), (10.0, 'A'))
 
     def test_without_module(self):
         info = ChannelInfo()
@@ -290,6 +397,21 @@ class DataTakerHookTests(unittest.TestCase):
             self.assertEqual(len(found), 1)
             self.assertIn('abc', found[0])
         taker.sequence_viewer.close()
+
+    def test_reconfigure_rebinds_open_viewer(self):
+        """ Configure again while the window is open: the next Run shows the new recorder """
+        taker = self.make_taker(FakeNIServer())
+        taker.create_sequence_recorder()
+        taker.start_sequence_recorder()
+        viewer, old = taker.sequence_viewer, taker.sequence_recorder
+        taker.create_sequence_recorder()
+        self.assertIsNot(taker.sequence_recorder, old)
+        taker.start_sequence_recorder()
+        self.assertIs(taker.sequence_viewer, viewer)
+        self.assertIs(viewer.recorder, taker.sequence_recorder)
+        viewer.update_view()
+        taker.sequence_recorder.stop()
+        viewer.close()
 
     def test_no_supporting_client_opens_no_window(self):
         taker = self.make_taker(FakeNIServer())

@@ -9,14 +9,20 @@ from types import SimpleNamespace
 
 import numpy as np
 
-# Stands in for atoms_circuits_lib.channels
+# Stands in for atoms_circuits_lib.channels, in its format: scales keyed by (device, line).
+# The fake NI server reads the monitor back as the setpoint's volts, so both scale alike.
 FAKE_CHANNELS = SimpleNamespace(
+    NI_AI_DEVICE='PXI1Slot2',
+    NI_DO_DEVICE='PXI1Slot4',
+    NI_AO_DEVICE='PXI1Slot6',
     MOT_VCO_AO='ao0',
     MOT_COIL_1_AO='ao4',
     MOT_COIL_2_AO='ao5',
     REPUMP_TTL='dio1',
-    COIL_1_MONITOR_AI='ai0',
-    CHANNEL_SCALES={'ao4': 10.0, 'ao5': 10.0},
+    MOT_COIL_1_MONITOR_AI='ai0',
+    MOT_COIL_2_MONITOR_AI='ai1',
+    CHANNEL_SCALES={('PXI1Slot6', 'ao4'): (10.0, 'A'), ('PXI1Slot6', 'ao5'): (10.0, 'A'),
+                    ('PXI1Slot2', 'ai0'): (10.0, 'A'), ('PXI1Slot2', 'ai1'): (10.0, 'A')},
     COIL_MONITORS={'ao4': 'ai0', 'ao5': 'ai1'},
 )
 

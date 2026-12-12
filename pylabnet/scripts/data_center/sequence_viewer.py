@@ -11,6 +11,7 @@ import json
 import os
 import threading
 import time
+import warnings
 
 import numpy as np
 import pyqtgraph as pg
@@ -24,6 +25,11 @@ MAX_FAILURES = 3           # a client method that fails this often in a row is d
 RETRY_ALWAYS = ('get_monitor_data',)    # never dropped: it fails whenever no monitor runs yet
 SHOT_TOLERANCE = 0.02      # s; a write this much before a shot's estimated start still belongs to it
 FIT_POINTS = 200           # most recent (time, count) pairs used to place a shot in PC time
+SHOTS_KEPT = 2             # per kind: the current shot and the previous one, drawn as a preview
+EVENT_KINDS = ('step', 'free')     # shots whose rows are drawn from the recorded writes
+POSITION = 'get_output_position'
+MONITOR_RECENT_S = 600.0   # monitor history the recorder keeps at full rate
+MONITOR_AVERAGED_HZ = 10.0     # rate the whole run's monitor history is averaged to
 REFRESH_MS = 100           # viewer redraw period
 SUFFIXES = ('_MONITOR_AI', '_AO', '_TTL', '_AI')    # dropped from constant names to make labels
 
@@ -34,10 +40,19 @@ class ChannelInfo:
 
     def __init__(self, module=None):
         constants = {n: v for n, v in vars(module).items() if n.isupper() and isinstance(v, str)} if module else {}
-        self.scales = dict(getattr(module, 'CHANNEL_SCALES', {}))
+        self.scales = dict(getattr(module, 'CHANNEL_SCALES', {}))     # {(device, line): (units per V, unit)}
         self.coil_monitors = dict(getattr(module, 'COIL_MONITORS', {}))
+        self.ai_device = getattr(module, 'NI_AI_DEVICE', None)        # the card the monitor runs on
         self._constant_of = {v: n for n, v in constants.items()}
-        self._known = set(self._constant_of) | set(self.scales) | set(self.coil_monitors)
+        self._known = set(self._constant_of) | {line for _, line in self.scales} | set(self.coil_monitors)
+
+    def scale(self, device, line):
+        """ (units per V, unit) of a line on a device, None for volts """
+        return self.scales.get((device, line))
+
+    def monitor_scale(self, monitor_line):
+        """ A monitor trace is scaled with its own entry, not its setpoint's (spec section 7) """
+        return self.scale(self.ai_device, monitor_line)
 
     @classmethod
     def from_config(cls, config, log=None):
@@ -88,9 +103,10 @@ class Shot:
     is the sequence counter (step) or the samples generated (pattern), and from them
     places sequence time 0 in PC time (spec section 2). """
 
-    def __init__(self, index, kind, rate=None, record=None):
+    def __init__(self, index, kind, rate=None, record=None, key=None):
         self.index = index
-        self.kind = kind                       # 'step' or 'pattern'
+        self.kind = kind                       # 'step', 'pattern' or 'free' (no clock: time from Run start)
+        self.key = key                         # (client name, record id or counter name) it follows
         self.rate = rate                       # counts or samples per s; None: fitted from the pairs
         self.count_offset = 1 if kind == 'step' else 0     # step time is (count - 1) / rate
         self.record_id = record['id'] if record else None
@@ -126,9 +142,8 @@ class Shot:
         t0 = self.t0()
         if t0 is None:
             return None
-        if not self.active:
-            return self.last_time()
-        t = now - t0
+        # A regenerating pattern's position keeps counting past the buffer, also when it ended
+        t = now - t0 if self.active else self.last_time()
         if self.duration:
             t = t % self.duration if self.regeneration else min(t, self.duration)
         return max(t, 0.0)
@@ -136,23 +151,66 @@ class Shot:
 
 class _Buffer:
     """ Append-only float array of fixed row count, grown by doubling so appends stay cheap.
-    view() is never written to again, so the GUI can read it while the recorder appends. """
+    With `keep`, only the last `keep` columns are held: when full, they move to a new array.
+    view() is never written to again, so the GUI and save can use it while the recorder
+    appends; take it under the recorder's lock, as append swaps the array. """
 
-    def __init__(self, rows):
+    def __init__(self, rows, keep=None):
+        self.keep = keep
         self._a = np.empty((rows, 4096))
         self.n = 0
 
     def append(self, block):
         m = block.shape[1]
         if self.n + m > self._a.shape[1]:
-            grown = np.empty((self._a.shape[0], max(2 * self._a.shape[1], self.n + m)))
-            grown[:, :self.n] = self._a[:, :self.n]
-            self._a = grown
+            kept = self.view()
+            size = 2 * min(self._a.shape[1], self.keep or self._a.shape[1])
+            grown = np.empty((self._a.shape[0], max(size, kept.shape[1] + m)))
+            grown[:, :kept.shape[1]] = kept
+            self._a, self.n = grown, kept.shape[1]
         self._a[:, self.n:self.n + m] = block
         self.n += m
 
     def view(self):
-        return self._a[:, :self.n]
+        return self._a[:, max(self.n - self.keep, 0) if self.keep else 0:self.n]
+
+
+class _MonitorHistory:
+    """ Monitor means of the run: the last MONITOR_RECENT_S at full rate and the whole run
+    averaged to MONITOR_AVERAGED_HZ, so memory stays bounded on long runs. In both, row 0 is
+    t_pc, then one row per channel. """
+
+    def __init__(self, channels, rate_hz):
+        self.channels, self.rate_hz = channels, rate_hz
+        rows = 1 + len(channels)
+        self.recent = _Buffer(rows, keep=int(round(MONITOR_RECENT_S * rate_hz)))
+        self.averaged = _Buffer(rows)
+        self._per = max(1, int(round(rate_hz / MONITOR_AVERAGED_HZ)))     # means per averaged point
+        self.averaged_rate_hz = rate_hz / self._per
+        self._pending = np.empty((rows, 0))     # means not yet making a whole averaged point
+
+    def append(self, block):
+        self.recent.append(block)
+        pending = np.hstack([self._pending, block])
+        whole = pending.shape[1] // self._per * self._per
+        if whole:
+            with warnings.catch_warnings():
+                warnings.simplefilter('ignore', RuntimeWarning)     # all-NaN while the monitor was paused
+                self.averaged.append(np.nanmean(pending[:, :whole].reshape(len(pending), -1, self._per), axis=2))
+        self._pending = pending[:, whole:]
+
+    def between(self, t_lo, t_hi):
+        """ (t_pc, data) from t_lo to t_hi: full rate where still held, averaged before that """
+        recent = self.recent.view()
+        lo, hi = np.searchsorted(recent[0], [t_lo, t_hi])
+        part = recent[:, lo:hi]
+        held_from = recent[0, 0] if recent.shape[1] else np.inf
+        if t_lo < held_from:
+            averaged = self.averaged.view()
+            lo, hi = np.searchsorted(averaged[0], [t_lo, min(t_hi, held_from)])
+            if hi > lo:
+                part = np.hstack([averaged[:, lo:hi], part])
+        return part[0], part[1:]
 
 
 class _Source:
@@ -185,11 +243,12 @@ class SequenceRecorder(QtCore.QThread):
     def _clear(self):
         with self._lock:
             self._records = {}         # id -> record, ordered by when last seen
-            self._events = []
-            self._monitor = None       # _Buffer: row 0 is t_pc, then one row per channel
-            self._monitor_info = None  # (channels, rate_hz)
+            self._events = []          # sorted by t_pc
+            self._monitor = None       # _MonitorHistory
             self._opx_status = None
-            self._shots = []
+            self._shots = []           # the newest SHOTS_KEPT per kind
+            self._shot_count = 0
+            self._t_start = time.time()    # origin of the free-running time axis (start of Run)
 
     # -- thread control
 
@@ -243,21 +302,27 @@ class SequenceRecorder(QtCore.QThread):
 
     def poll(self, slow=True):
         """ One polling round over all sources (the thread's loop body) """
+        positions = {}
         for src in self._sources:
-            pos = self._call(src, 'get_output_position')
+            pos = self._call(src, POSITION)
             if isinstance(pos, dict):
                 pattern = pos.get('pattern')
                 if pattern and pattern['id'] not in self._records:
                     self._poll_record(src)     # the record gives the rate, which the shot needs
-                self._feed_position(pos)
-            if slow:
-                self._poll_record(src)
-                self._poll_events(src)
-                self._poll_monitor(src)
-                status = self._call(src, 'get_job_status')
-                if status is not None:
-                    with self._lock:
-                        self._opx_status = status
+                positions[src.name] = pos
+        # A failed call says nothing about its card; one dropped for the run means no sequence there
+        unknown = {src.name for src in self._sources if src.failures.get(POSITION) and POSITION not in src.dropped}
+        self._feed_positions(positions, unknown)
+        if not slow:
+            return
+        for src in self._sources:
+            self._poll_record(src)
+            self._poll_events(src)
+            self._poll_monitor(src)
+            status = self._call(src, 'get_job_status')
+            if status is not None:
+                with self._lock:
+                    self._opx_status = status
 
     def _call(self, src, method, *args):
         """ Calls a method on the recorder's own client; None on failure. A method that fails
@@ -288,8 +353,13 @@ class SequenceRecorder(QtCore.QThread):
         result = self._call(src, 'get_events', src.event_next)
         if result:
             src.event_next = result['next']
+            new = sorted(result['events'], key=_t_pc)
             with self._lock:
-                self._events.extend(result['events'])
+                # Another card's poll may bring writes older than the newest held: merge by time
+                late = new and self._events and new[0]['t_pc'] < self._events[-1]['t_pc']
+                self._events.extend(new)
+                if late:
+                    self._events.sort(key=_t_pc)
 
     def _poll_monitor(self, src):
         result = self._call(src, 'get_monitor_data', src.monitor_next)
@@ -301,11 +371,11 @@ class SequenceRecorder(QtCore.QThread):
         data = np.asarray(result['data'], dtype=float)
         if data.ndim != 2 or data.shape[1] == 0:
             return
-        info = (list(result['channels']), float(result['rate_hz']))
-        t_pc = result['t0_pc'] + (result['start_index'] + np.arange(data.shape[1])) / info[1]
+        channels, rate_hz = list(result['channels']), float(result['rate_hz'])
+        t_pc = result['t0_pc'] + (result['start_index'] + np.arange(data.shape[1])) / rate_hz
         with self._lock:
-            if self._monitor is None or self._monitor_info != info:
-                self._monitor, self._monitor_info = _Buffer(1 + len(info[0])), info
+            if self._monitor is None or (self._monitor.channels, self._monitor.rate_hz) != (channels, rate_hz):
+                self._monitor = _MonitorHistory(channels, rate_hz)
             self._monitor.append(np.vstack([t_pc, data]))
         src.monitor_next = result['start_index'] + data.shape[1]
 
@@ -318,38 +388,64 @@ class SequenceRecorder(QtCore.QThread):
         shots = [s for s in self._shots if s.kind == kind]
         return shots[-1] if shots else None
 
-    def _feed_position(self, pos):
-        """ Adds a polled position to the shots, starting a new shot when the sequence restarts """
-        with self._lock:
-            t_pc, pattern = pos['t_pc'], pos.get('pattern')
+    def _feed_positions(self, positions, unknown):
+        """ Adds one poll round's positions ({client name: answer}) to the shots. Decided from
+        all clients' answers together: a card with no pattern or no counter says nothing
+        about the sequence another card plays. """
+        patterns, counters = {}, {}
+        for name, pos in positions.items():
+            pattern = pos.get('pattern')
             record = self._records.get(pattern['id']) if pattern else None
-            shot = self._current('pattern')
-            if shot is not None and not pattern:
-                shot.active = False
-            elif pattern and record:
-                generated = pattern['samples_generated']
-                if (shot is None or shot.record_id != pattern['id'] or generated < shot.position[-1]
-                        or (pattern['running'] and not shot.active)):
-                    shot = self._new_shot('pattern', record['sample_rate'], record)
-                shot.t_pc.append(t_pc)
-                shot.position.append(generated)
-                shot.active = bool(pattern['running'])
+            if record:
+                patterns[(name, record['id'])] = (pos['t_pc'], pattern['samples_generated'], pattern['running'], record)
+            for counter, count in (pos.get('counters') or {}).items():
+                counters[(name, counter)] = (pos['t_pc'], count, True, None)
+        # Preferred when a new shot starts: the pattern armed last, the first counter by name
+        newest = sorted(patterns, key=lambda k: patterns[k][3].get('armed_at', 0.0), reverse=True)
+        with self._lock:
+            self._feed('pattern', {k: patterns[k] for k in newest}, unknown)
+            self._feed('step', {k: counters[k] for k in sorted(counters)}, unknown)
 
-            counters = pos.get('counters') or {}
-            shot = self._current('step')
-            if shot is not None and not counters:
-                shot.active = False           # reappearing counter = new shot
-            elif counters:
-                count = counters[sorted(counters)[0]]
-                if shot is None or not shot.active or count < shot.position[-1]:
-                    shot = self._new_shot('step')
-                shot.rate = self._clock_rate() or shot.rate
-                shot.t_pc.append(t_pc)
-                shot.position.append(count)
+    def _feed(self, kind, found, unknown):
+        """ found: {key: (t_pc, position, running, record)} of one kind, preferred first.
+        Starts a new shot when the sequence restarts. """
+        shot = self._current(kind)
+        if shot is not None and shot.key[0] in unknown:
+            return
+        if not found:
+            if shot is not None:
+                shot.active = False       # reappearing pattern or counter = new shot
+            return
+        key = shot.key if shot is not None and shot.key in found else next(iter(found))
+        t_pc, position, running, record = found[key]
+        if position is None:
+            return                        # the card could not read its position this time
+        if shot is None or shot.key != key or position < shot.position[-1] or (running and not shot.active):
+            if shot is not None and not running:
+                shot.active = False       # e.g. another card's finished pattern: not a new pass
+                return
+            shot = self._new_shot(kind, key, record)
+        if kind == 'step':
+            shot.rate = self._clock_rate() or shot.rate
+        shot.t_pc.append(t_pc)
+        shot.position.append(position)
+        shot.active = bool(running)
 
-    def _new_shot(self, kind, rate=None, record=None):
-        shot = Shot(len(self._shots), kind, rate, record)
+    def _new_shot(self, kind, key, record=None):
+        shot = Shot(self._shot_count, kind, record['sample_rate'] if record else None, record, key)
+        self._shot_count += 1
+        # Only the current and previous shot of a kind are drawn; older ones are let go
+        mine = [s for s in self._shots if s.kind == kind]
+        if len(mine) >= SHOTS_KEPT:
+            self._shots.remove(mine[0])
         self._shots.append(shot)
+        return shot
+
+    def _free_shot(self):
+        """ Stands in when there is no sequence clock and no pattern (e.g. mot_coils.py): writes
+        and monitor on a free-running time axis from the start of Run """
+        shot = Shot(-1, 'free', rate=1.0)
+        shot.t_pc, shot.position = [self._t_start], [0]
         return shot
 
     # -- what the viewer reads
@@ -361,20 +457,22 @@ class SequenceRecorder(QtCore.QThread):
 
     def snapshot(self):
         """ Everything the viewer draws, with PC times already mapped to sequence time.
-        Only the newest two shots per kind are included (current, and previous as preview). """
+        Holds the newest shots per kind (current, and previous as preview); without any shot,
+        one free-running shot from the start of Run. """
         now = time.time()
         with self._lock:
-            shots = [s for kind in ('pattern', 'step') for s in [s for s in self._shots if s.kind == kind][-2:]]
-            shots = sorted((s for s in shots if s.t0() is not None), key=lambda s: s.index)
+            held = self._shots or [self._free_shot()]
+            shots = [s for s in held if s.t0() is not None]
             starts = {s.index: s.t0() - SHOT_TOLERANCE for s in shots}
             ends = {}
             for s in shots:
                 later = [starts[o.index] for o in shots if o.kind == s.kind and o.index > s.index]
                 ends[s.index] = min(later) if later else np.inf
 
+            # Newest first, so the walk stops at the first write older than every shot
             events = []
-            for e in self._events[::-1]:
-                owner = [s for s in shots if starts[s.index] <= e['t_pc'] < ends[s.index] and s.kind == 'step']
+            for e in reversed(self._events):
+                owner = [s for s in shots if starts[s.index] <= e['t_pc'] < ends[s.index] and s.kind in EVENT_KINDS]
                 if owner:
                     events.append((owner[0].index, max(e['t_pc'] - owner[0].t0(), 0.0),
                                    e['device'], e['channel'], e['value']))
@@ -384,13 +482,12 @@ class SequenceRecorder(QtCore.QThread):
 
             monitor = None
             if self._monitor is not None:
-                buf = self._monitor.view()
                 segments = []
                 for s in shots:
-                    lo, hi = np.searchsorted(buf[0], [starts[s.index], ends[s.index]])
-                    if hi > lo:
-                        segments.append((s.index, buf[0, lo:hi] - s.t0(), buf[1:, lo:hi]))
-                monitor = {'channels': self._monitor_info[0], 'rate_hz': self._monitor_info[1],
+                    t, data = self._monitor.between(starts[s.index], ends[s.index])
+                    if t.size:
+                        segments.append((s.index, t - s.t0(), data))
+                monitor = {'channels': self._monitor.channels, 'rate_hz': self._monitor.rate_hz,
                            'segments': segments}
 
             patterns = {}
@@ -398,11 +495,11 @@ class SequenceRecorder(QtCore.QThread):
                 if record.get('source') == 'ni':
                     patterns[record['device']] = record
             opx = [r for r in self._records.values() if r.get('source') == 'opx']
-            last = self._shots[-1] if self._shots else None
+            last = held[-1]
             return {
                 'shots': [{'index': s.index, 'kind': s.kind, 'active': s.active, 'duration': s.duration,
                            'last_time': s.last_time(), 'record_id': s.record_id} for s in shots],
-                'cursor': last.cursor(now) if last else None,
+                'cursor': last.cursor(now),
                 'patterns': list(patterns.values()),
                 'events': events,
                 'monitor': monitor,
@@ -412,12 +509,17 @@ class SequenceRecorder(QtCore.QThread):
     # -- saving
 
     def save(self, folder):
-        """ Writes folder/sequence/ (spec section 7); returns that path, None if nothing was recorded """
+        """ Writes folder/sequence/ (spec section 7); returns that path, None if nothing was recorded.
+        monitor.npz: `data` (n_channels, n) volts with `t_pc` (n,) at `rate_hz`, the last
+        MONITOR_RECENT_S at full rate; `averaged_data` / `averaged_t_pc` at `averaged_rate_hz`,
+        the whole run; `channels`. """
         with self._lock:
+            # Views, not copies: they are never written again, so they are saved after the lock
             records = list(self._records.values())
             events = list(self._events)
-            monitor = self._monitor.view().copy() if self._monitor is not None else None
-            monitor_info = self._monitor_info
+            monitor = self._monitor
+            if monitor is not None:
+                recent, averaged = monitor.recent.view(), monitor.averaged.view()
         if not (records or events or monitor is not None):
             return None
         path = os.path.join(folder, 'sequence')
@@ -433,13 +535,18 @@ class SequenceRecorder(QtCore.QThread):
         with open(os.path.join(path, 'events.json'), 'w') as f:
             json.dump(events, f, default=_json_default)
         if monitor is not None:
-            np.savez_compressed(os.path.join(path, 'monitor.npz'), data=monitor[1:], t_pc=monitor[0],
-                                channels=np.array(monitor_info[0]), rate_hz=monitor_info[1])
+            np.savez_compressed(os.path.join(path, 'monitor.npz'), data=recent[1:], t_pc=recent[0],
+                                rate_hz=monitor.rate_hz, averaged_data=averaged[1:], averaged_t_pc=averaged[0],
+                                averaged_rate_hz=monitor.averaged_rate_hz, channels=np.array(monitor.channels))
         return path
 
 
 def _json_default(o):
     return o.tolist() if hasattr(o, 'tolist') else str(o)
+
+
+def _t_pc(event):
+    return event['t_pc']
 
 
 def stairs(t, values, t_end):
@@ -468,8 +575,6 @@ class SequenceViewer(QtWidgets.QMainWindow):
 
     def __init__(self, recorder, title='Sequence'):
         super().__init__()
-        self.recorder = recorder
-        self.info = recorder.channels
         self.setWindowTitle(title)
         self.resize(1000, 700)
         self.layout = pg.GraphicsLayoutWidget()
@@ -477,11 +582,18 @@ class SequenceViewer(QtWidgets.QMainWindow):
         self.plots = {}          # row key -> PlotItem
         self.curves = {}         # (row key, 'now' | 'prev' | 'monitor') -> PlotDataItem
         self.cursors = []
-        self._stairs = {}        # (record id, line) -> (x, y): pattern curves are built once
-        self._keys = None
+        self.set_recorder(recorder)
         self.timer = QtCore.QTimer(self)
         self.timer.timeout.connect(self.update_view)
         self.timer.start(REFRESH_MS)
+
+    def set_recorder(self, recorder):
+        """ Shows `recorder` from now on: DataTaker makes a new one at every Configure, and
+        an open window must follow it (with its channels module) """
+        self.recorder = recorder
+        self.info = recorder.channels
+        self._stairs = {}        # (record id, line) -> (x, y): pattern curves are built once
+        self._keys = None        # rows are rebuilt at the next redraw
 
     def closeEvent(self, event):
         self.timer.stop()
@@ -493,10 +605,12 @@ class SequenceViewer(QtWidgets.QMainWindow):
         """ {row key: {'now' | 'prev' | 'monitor': (x, y)}} and {row key: (label, unit, digital)} """
         traces, meta = {}, {}
 
-        def add(key, which, x, y, digital=False):
-            scale = None if digital else self.info.scales.get(key)
-            meta[key] = (self.info.label(key), 'A' if scale else ('' if digital else 'V'), digital)
-            traces.setdefault(key, {})[which] = (x, y * scale if scale else y)
+        def add(key, which, x, y, digital=False, scale=None):
+            """ scale: (units per V, unit) from CHANNEL_SCALES; None or digital: as is. The first
+            trace of a row (the setpoint, added before its monitor) gives the row its unit. """
+            factor, unit = scale if scale and not digital else (1.0, '' if digital else 'V')
+            meta.setdefault(key, (self.info.label(key), unit, digital))
+            traces.setdefault(key, {})[which] = (x, y * factor)
 
         shots = snap['shots']
         current = shots[-1] if shots else None
@@ -505,16 +619,17 @@ class SequenceViewer(QtWidgets.QMainWindow):
         if current and current['kind'] == 'pattern':
             shown = [current]
         which_of = {s['index']: 'now' if s is current else 'prev' for s in shown}
-        if current and current['kind'] == 'step':
+        if current and current['kind'] in EVENT_KINDS:
             end_of = {s['index']: (snap['cursor'] if s is current and snap['cursor'] is not None
                                    else s['last_time']) for s in shown}
             grouped = {}
             for index, t, device, line, value in snap['events']:
                 if index in which_of:
-                    grouped.setdefault((index, self.info.key(device, line), is_digital(line)), []).append((t, value))
-            for (index, key, digital), points in grouped.items():
+                    grouped.setdefault((index, device, line), []).append((t, value))
+            for (index, device, line), points in grouped.items():
                 t, v = np.array(points).T
-                add(key, which_of[index], *stairs(t, v, end_of[index]), digital)
+                add(self.info.key(device, line), which_of[index], *stairs(t, v, end_of[index]),
+                    is_digital(line), self.info.scale(device, line))
         else:
             for record in snap['patterns']:
                 for line, channel in record['channels'].items():
@@ -523,13 +638,15 @@ class SequenceViewer(QtWidgets.QMainWindow):
                         t_end = record['n_samples'] / record['sample_rate']
                         self._stairs[cache_key] = stairs(channel['index'] / record['sample_rate'],
                                                          channel['value'], t_end)
-                    add(self.info.key(record['device'], line), 'now', *self._stairs[cache_key], is_digital(line))
+                    add(self.info.key(record['device'], line), 'now', *self._stairs[cache_key], is_digital(line),
+                        self.info.scale(record['device'], line))
 
         if snap['monitor']:
             for index, t, data in snap['monitor']['segments']:
                 if index in which_of:
                     for line, y in zip(snap['monitor']['channels'], data):
-                        add(self.info.monitor_key(line), 'monitor' if which_of[index] == 'now' else 'monitor_prev', t, y)
+                        add(self.info.monitor_key(line), 'monitor' if which_of[index] == 'now' else 'monitor_prev',
+                            t, y, scale=self.info.monitor_scale(line))
         if snap['opx']['record']:
             meta[self.OPX_KEY] = ('OPX', '', True)
         return traces, meta
