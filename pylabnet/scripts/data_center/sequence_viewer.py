@@ -26,6 +26,7 @@ RETRY_ALWAYS = ('get_monitor_data',)    # never dropped: it fails whenever no mo
 SHOT_TOLERANCE = 0.02      # s; a write this much before a shot's estimated start still belongs to it
 FIT_POINTS = 200           # most recent (time, count) pairs used to place a shot in PC time
 SHOTS_KEPT = 2             # per kind: the current shot and the previous one, drawn as a preview
+SAME_START_S = 0.1         # s; shots of two kinds starting this close are one sequence (a pattern and its counter)
 EVENT_KINDS = ('step', 'free')     # shots whose rows are drawn from the recorded writes
 POSITION = 'get_output_position'
 MONITOR_RECENT_S = 600.0   # monitor history the recorder keeps at full rate
@@ -130,6 +131,10 @@ class Shot:
         if not rate or not self.t_pc:
             return None
         t, n = np.array(self.t_pc[-FIT_POINTS:]), np.array(self.position[-FIT_POINTS:])
+        started = n > 0
+        if started.any():
+            # A pair from before the first edge only says that t0 is later
+            t, n = t[started], n[started]
         return float(np.median(t - (n - self.count_offset) / rate))
 
     def last_time(self):
@@ -455,14 +460,17 @@ class SequenceRecorder(QtCore.QThread):
         with self._lock:
             return bool(self._records or self._events or self._monitor is not None)
 
-    def snapshot(self):
+    def snapshot(self, first=False):
         """ Everything the viewer draws, with PC times already mapped to sequence time.
         Holds the newest shots per kind (current, and previous as preview); without any shot,
-        one free-running shot from the start of Run. """
+        one free-running shot from the start of Run. The shot the viewer follows is last
+        (see _followed); with `first`, the first held one is followed instead. """
         now = time.time()
         with self._lock:
             held = self._shots or [self._free_shot()]
             shots = [s for s in held if s.t0() is not None]
+            current = _followed(shots, first) if shots else held[-1]
+            shots = [s for s in shots if s is not current] + [s for s in shots if s is current]
             starts = {s.index: s.t0() - SHOT_TOLERANCE for s in shots}
             ends = {}
             for s in shots:
@@ -495,11 +503,10 @@ class SequenceRecorder(QtCore.QThread):
                 if record.get('source') == 'ni':
                     patterns[record['device']] = record
             opx = [r for r in self._records.values() if r.get('source') == 'opx']
-            last = held[-1]
             return {
                 'shots': [{'index': s.index, 'kind': s.kind, 'active': s.active, 'duration': s.duration,
                            'last_time': s.last_time(), 'record_id': s.record_id} for s in shots],
-                'cursor': last.cursor(now),
+                'cursor': current.cursor(now),
                 'patterns': list(patterns.values()),
                 'events': events,
                 'monitor': monitor,
@@ -541,6 +548,15 @@ class SequenceRecorder(QtCore.QThread):
         return path
 
 
+def _followed(shots, first=False):
+    """ The shot the viewer follows: the one that started last (first: first). A pattern and
+    a counter on the clock that plays it (e.g. the PatternClock of mot_absorption_imaging.py)
+    start on the same edge; then the pattern, known in full when armed, is followed. """
+    start = (min if first else max)(s.t0() for s in shots)
+    return max((s for s in shots if abs(s.t0() - start) < SAME_START_S),
+               key=lambda s: (s.kind == 'pattern', s.index))
+
+
 def _json_default(o):
     return o.tolist() if hasattr(o, 'tolist') else str(o)
 
@@ -569,19 +585,28 @@ def rate_text(rate_hz):
 class SequenceViewer(QtWidgets.QMainWindow):
     """ One row per channel on a shared time axis (s), a cursor at the present sequence
     time. Step shots: current solid, previous faint. Measured coil currents sit in the row
-    of the setpoint they read back. """
+    of the setpoint they read back. The plan, the last DataTaker Preview's shot, is drawn
+    dashed under each row (spec section 9). """
 
     OPX_KEY = 'OPX'
 
-    def __init__(self, recorder, title='Sequence'):
+    def __init__(self, recorder, title='Sequence', plan=None):
+        """ :param plan: kept from an earlier window (see keep_plan) """
         super().__init__()
         self.setWindowTitle(title)
         self.resize(1000, 700)
         self.layout = pg.GraphicsLayoutWidget()
         self.setCentralWidget(self.layout)
         self.plots = {}          # row key -> PlotItem
-        self.curves = {}         # (row key, 'now' | 'prev' | 'monitor') -> PlotDataItem
+        self.curves = {}         # (row key, 'now' | 'prev' | 'monitor' | 'monitor_prev' | 'plan') -> PlotDataItem
         self.cursors = []
+        self.show_plan = self.addToolBar('View').addAction('Show preview')
+        self.show_plan.setCheckable(True)
+        self.show_plan.setChecked(True)
+        self.show_plan.setToolTip('Draw the last preview (dashed) under what runs now')
+        self.show_plan.toggled.connect(lambda _: self.set_plan(self.plan))
+        self.plan = {}           # row key -> ((label, unit, digital), (x, y))
+        self.set_plan(plan)
         self.set_recorder(recorder)
         self.timer = QtCore.QTimer(self)
         self.timer.timeout.connect(self.update_view)
@@ -598,6 +623,32 @@ class SequenceViewer(QtWidgets.QMainWindow):
     def closeEvent(self, event):
         self.timer.stop()
         super().closeEvent(event)
+
+    # -- the plan (spec section 9)
+
+    def keep_plan(self):
+        """ Keeps the rows the recorder's first shot drew, in sequence time, as the plan
+        (DataTaker calls it when a preview ends: its one shot, also if the script started a
+        second before it stopped); it stays when the window follows another recorder, until
+        clear_plan() """
+        traces, meta = self._traces(self.recorder.snapshot(first=True))
+        self.set_plan({key: (meta[key], trace['now']) for key, trace in traces.items() if 'now' in trace})
+
+    def clear_plan(self):
+        self.set_plan(None)
+
+    def set_plan(self, plan):
+        self.plan = dict(plan or {})
+        self.show_plan.setEnabled(bool(self.plan))
+        self._keys = None        # rows (and the legend) are rebuilt at the next redraw
+
+    def _with_plan(self, traces, meta):
+        """ Adds the plan to a redraw's traces, with rows for channels only it has """
+        if self.show_plan.isChecked():
+            for key, (row, xy) in self.plan.items():
+                meta.setdefault(key, row)
+                traces.setdefault(key, {})['plan'] = xy
+        return traces, meta
 
     # -- building the traces to draw
 
@@ -688,7 +739,11 @@ class SequenceViewer(QtWidgets.QMainWindow):
             color = pg.intColor(i, hues=max(len(order), 6))
             faint = pg.mkColor(color)
             faint.setAlpha(70)
-            styles = {'now': pg.mkPen(color, width=2), 'prev': pg.mkPen(faint, width=2),
+            planned = pg.mkColor(color)
+            planned.setAlpha(140)
+            # The plan first, so it is drawn under the rest
+            styles = {'plan': pg.mkPen(planned, width=2, style=QtCore.Qt.DashLine),
+                      'now': pg.mkPen(color, width=2), 'prev': pg.mkPen(faint, width=2),
                       'monitor': pg.mkPen('y', width=1), 'monitor_prev': pg.mkPen(pg.mkColor(255, 255, 0, 70), width=1)}
             for which, pen in styles.items():
                 curve = pg.PlotDataItem(pen=pen)
@@ -697,6 +752,11 @@ class SequenceViewer(QtWidgets.QMainWindow):
                 plot.addItem(curve)
                 self.curves[(key, which)] = curve
         self.layout.ci.layout.setSpacing(2)
+        if order and order[0] != self.OPX_KEY and self.plan and self.show_plan.isChecked():
+            # Says which is which, once, in the top row
+            legend = self.plots[order[0]].addLegend(offset=(-5, 5))
+            legend.addItem(self.curves[(order[0], 'now')], 'run')
+            legend.addItem(self.curves[(order[0], 'plan')], 'preview (plan)')
         if self.OPX_KEY in self.plots:
             self.layout.ci.layout.setRowStretchFactor(len(order) - 1, 1)
             self.opx_text = pg.TextItem(anchor=(0, 0.5))
@@ -706,15 +766,13 @@ class SequenceViewer(QtWidgets.QMainWindow):
     def update_view(self):
         """ Redraws from the recorder's snapshot (timer, GUI thread) """
         snap = self.recorder.snapshot()
-        traces, meta = self._traces(snap)
+        traces, meta = self._with_plan(*self._traces(snap))
         keys = sorted(meta)
         if keys != self._keys:
             self._rebuild_rows(meta)
             self._keys = keys
-        for key in self.plots:
-            for which in ('now', 'prev', 'monitor', 'monitor_prev'):
-                x, y = traces.get(key, {}).get(which, ([], []))
-                self.curves[(key, which)].setData(x, y)
+        for (key, which), curve in self.curves.items():
+            curve.setData(*traces.get(key, {}).get(which, ([], [])))
         # A run with no sequence clock or pattern is drawn from Run start, so say so
         free = bool(snap['shots']) and snap['shots'][-1]['kind'] == 'free'
         if self.plots:

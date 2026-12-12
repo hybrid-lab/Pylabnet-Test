@@ -745,7 +745,7 @@ class SimRig:
 
     def _driver(self, server_type, config):
         if server_type == 'nidaqmx':
-            settings = load_device_config('nidaqmx', config)
+            settings = load_device_config('nidaqmx', config, LogHandler())    # None if missing
             if not settings or 'device_id' not in settings:
                 raise SimulationError(f'no device_id in configs/devices/nidaqmx/{config}.json: cannot tell which '
                                       f'card nidaqmx_{config} is')
@@ -754,7 +754,7 @@ class SimRig:
             return self._ni.Driver(settings['device_id'], logger=self._server_log)
         if server_type == 'OPX':
             return simulated_opx(self.hardware.clock, self._server_log)
-        settings = load_device_config(server_type, config) or {}
+        settings = load_device_config(server_type, config, LogHandler()) or {}
         return SimCamera(settings.get('name', f'{server_type} {config}'), server_type.split('_')[0],
                          exposure_us=settings.get('exposure_us', 1000.0),
                          gain=settings.get('gain_db', settings.get('gain', 0.0)))

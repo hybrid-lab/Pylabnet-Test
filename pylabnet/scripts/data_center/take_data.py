@@ -3,6 +3,9 @@
 
 import os
 import sys
+import copy
+import shutil
+import tempfile
 import importlib
 import uuid
 import time
@@ -16,10 +19,14 @@ from pylabnet.gui.pyqt.external_gui import Window
 from pylabnet.utils.helper_methods import load_config, generic_save, unpack_launcher, save_metadata, load_script_config, find_client, get_ip, get_dated_subdirectory_filepath
 from pylabnet.scripts.data_center import datasets
 from pylabnet.scripts.data_center.sequence_viewer import ChannelInfo, SequenceRecorder, SequenceViewer
+from pylabnet.scripts.data_center import simulation
 from PyQt5.QtWidgets import QLabel, QLineEdit, QPushButton
 
 
 REFRESH_RATE = 150   # refresh rate in ms, try increasing if GUI lags
+PREVIEW_CHECK_MS = 100       # how often a preview looks whether its shot is over
+PREVIEW_TIMEOUT_S = 180.0    # a preview still running after this long is stopped, with a warning
+PREVIEW_GRACE_S = 10.0       # a script that has not stopped this long after being asked loses its simulated hardware
 
 
 class DataTaker:
@@ -30,6 +37,7 @@ class DataTaker:
         self.dataset = None
         self.sequence_recorder = None
         self.sequence_viewer = None
+        self.preview_state = None    # while a preview runs: its rig, temp folder and timing
 
         # Instantiate GUI window
         self.gui = Window(
@@ -75,9 +83,9 @@ class DataTaker:
             )
 
             if (client == None):
-                self.missing_clients[f"{client_type}_{client_config}"] = [client_type, client_config]
+                self.missing_clients[simulation.client_name(client_entry)] = [client_type, client_config]
             else:
-                self.clients[f"{client_type}_{client_config}"] = client
+                self.clients[simulation.client_name(client_entry)] = client
 
         for client_name, client_obj in self.clients.items():
             client_item = QtWidgets.QListWidgetItem(client_name)
@@ -92,6 +100,7 @@ class DataTaker:
 
         # Configure button clicks
         self.gui.configure.clicked.connect(self.configure)
+        self.gui.preview.clicked.connect(self.preview)
         self.gui.run.clicked.connect(self.run)
         self.gui.save.clicked.connect(self.save)
         self.gui.clearData.clicked.connect(self.clear_data)
@@ -240,32 +249,57 @@ class DataTaker:
         else:
             pass
 
+    def busy(self, action):
+        """ True, and logged, while an experiment or a preview runs: `action` must wait """
+        try:
+            running = self.experiment_thread.isRunning()
+        except Exception:
+            # No thread yet, or Qt has deleted the finished one
+            running = False
+        if running or self.preview_state is not None:
+            self.log.warn(f'Did not {action}: the {"preview" if self.preview_state else "experiment"} '
+                          f'is still in progress')
+        return running or self.preview_state is not None
+
     def configure(self):
         """ Configures the currently selected experiment + dataset """
 
         self.log.info("THE EXPERIMENT IS CONFIURING")
 
         # If the experiment is running, do nothing
-        try:
-            if self.experiment_thread.isRunning():
-                self.log.warn('Did not configure experiment, since it '
-                              'is still in progress')
-                return
-        except:
-            pass
-
-        if not hasattr(self, 'exp_name'):
-            self.log.error('No experiment selected. Click a script in the Experiments list first.')
+        if self.busy('configure experiment'):
             return
-
-        if not self.valid_init_dict:
-            self.log.warn("No valid INIT_DICT found.")
 
         # Until configure succeeds, Run is refused (it checks for a dataset)
         self.dataset = None
 
         # Load the config
         self.reload_config()
+
+        if not self.set_up_experiment(self.config, self.clients):
+            return
+
+        self.log.info(f'Experiment {self.exp_name} configured')
+        self.gui.exp_preview.setStyleSheet('font: 10pt "Consolas"; '
+                                           'color: rgb(255, 255, 255); '
+                                           'background-color: rgb(50, 50, 50);')
+
+    def set_up_experiment(self, config, clients, channels=None, preview=False):
+        """ What Configure and Preview share: loads the selected script, makes a fresh dataset
+        on `config` with a sequence recorder over `clients`, and runs the script's configure()
+        with `clients`. Returns True if all went well; on failure logs why, and
+        self.dataset is None.
+
+        :param channels: ChannelInfo for the recorder; None: from `config`
+        :param preview: sets dataset.preview, so scripts can skip what only a real run does
+        """
+
+        if not hasattr(self, 'exp_name'):
+            self.log.error('No experiment selected. Click a script in the Experiments list first.')
+            return False
+
+        if not self.valid_init_dict:
+            self.log.warn("No valid INIT_DICT found.")
 
         # Load experiment module
         self.module = importlib.import_module(self.exp_name)
@@ -289,20 +323,21 @@ class DataTaker:
         except AttributeError:
             error_msg = "No 'define_dataset' method found in experiment script."
             self.log.error("No 'define_dataset' method found in experiment script.")
-            return
+            return False
 
         try:
             self.dataset = getattr(datasets, classname)(
                 gui=self.gui,
                 log=self.log,
-                config=self.config
+                config=config
             )
         except AttributeError:
             error_msg = f"Dataset name {classname} as provided in 'define_dataset' method in experiment script is not valid."
             self.log.error(error_msg)
-            return
+            return False
+        self.dataset.preview = preview
         self.sync_notes()
-        self.create_sequence_recorder()
+        self.create_sequence_recorder(clients, channels)
 
         # Load input dict from GUI so it is accessible for config function.
         self.load_input_dict()
@@ -310,28 +345,25 @@ class DataTaker:
         # Run any pre-experiment configuration
         if hasattr(self.module, 'configure'):
             try:
-                self.module.configure(dataset=self.dataset, **self.clients)
+                self.module.configure(dataset=self.dataset, **clients)
             except Exception as e:
                 self.dataset = None
-                self.log.error(f'Experiment {self.exp_name} configure failed, fix and press Configure again: '
-                               f'{type(e).__name__}: {e}')
-                return
+                self.log.error(f'Experiment {self.exp_name} configure failed, fix and press '
+                               f'{"Preview" if preview else "Configure"} again: {type(e).__name__}: {e}')
+                return False
         self.experiment = self.module.experiment
+        return True
 
-        self.log.info(f'Experiment {self.exp_name} configured')
-        self.gui.exp_preview.setStyleSheet('font: 10pt "Consolas"; '
-                                           'color: rgb(255, 255, 255); '
-                                           'background-color: rgb(50, 50, 50);')
-
-    def create_sequence_recorder(self):
+    def create_sequence_recorder(self, clients=None, channels=None):
         """ Sets up the sequence recorder (a fresh one per Configure, with the channels module
-        reloaded) and hands it to the dataset, so scripts can save it with their data """
+        reloaded) over `clients` (default: DataTaker's) and hands it to the dataset, so
+        scripts can save it with their data """
         if self.sequence_recorder is not None:
             self.sequence_recorder.stop()
         try:
             self.sequence_recorder = SequenceRecorder(
-                self.clients,
-                channels=ChannelInfo.from_config(self.config, self.log),
+                self.clients if clients is None else clients,
+                channels=channels or ChannelInfo.from_config(self.config, self.log),
                 log=self.log
             )
         except Exception as e:
@@ -347,10 +379,13 @@ class DataTaker:
             return
         recorder.start()
         if self.sequence_viewer is None or not self.sequence_viewer.isVisible():
-            self.sequence_viewer = SequenceViewer(recorder)
+            # A new window keeps the plan of the one closed (spec section 9)
+            plan = self.sequence_viewer.plan if self.sequence_viewer is not None else None
+            self.sequence_viewer = SequenceViewer(recorder, plan=plan)
         else:
             # Still open from an earlier run: Configure may have made a new recorder since
             self.sequence_viewer.set_recorder(recorder)
+        self.sequence_viewer.setWindowTitle('Sequence - preview' if self.preview_state else 'Sequence')
         self.sequence_viewer.show()
 
     def sync_notes(self):
@@ -371,78 +406,18 @@ class DataTaker:
 
         # Run experiment
         if self.gui.run.text() == 'Run':
+            if self.preview_state is not None:
+                self.log.error('A preview is running. Wait for it to end, press Configure, then Run.')
+                return
             if self.dataset is None:
                 self.log.error('Nothing configured. Select a script and press Configure (check the log for configure errors).')
                 return
             self.gui.run.setStyleSheet('background-color: red')
             self.gui.run.setText('Stop')
+            self.gui.preview.setEnabled(False)
             self.log.info('Experiment started')
             self.start_sequence_recorder()
-
-            # Run update thread
-            self.update_thread = UpdateThread(
-                autosave=self.gui.autosave.isChecked(),
-                save_time=self.gui.autosave_interval.value()
-            )
-            self.update_thread.data_updated.connect(self.dataset.update)
-            self.update_thread.save_flag.connect(self.save)
-            self.gui.autosave.toggled.connect(self.update_thread.update_autosave)
-            self.gui.autosave_interval.valueChanged.connect(self.update_thread.update_autosave_interval)
-
-            '''
-            # Step 2: Create a QThread object
-            self.thread = QThread()
-            # Step 3: Create a worker object
-            self.worker = Worker()
-            # Step 4: Move worker to the thread
-            self.worker.moveToThread(self.thread)
-            # Step 5: Connect signals and slots
-            self.thread.started.connect(self.worker.run)
-            self.worker.finished.connect(self.thread.quit)
-            self.worker.finished.connect(self.worker.deleteLater)
-            self.thread.finished.connect(self.thread.deleteLater)
-            self.worker.progress.connect(self.reportProgress)
-            # Step 6: Start the thread
-            self.thread.start()
-
-            # Final resets
-            self.longRunningBtn.setEnabled(False)
-            self.thread.finished.connect(
-                lambda: self.longRunningBtn.setEnabled(True)
-            )
-            self.thread.finished.connect(
-                lambda: self.stepLabel.setText("Long-Running Step: 0")
-            )
-            '''
-
-            # self.experiment_thread = ExperimentThread(
-            #     self.experiment,
-            #     dataset=self.dataset,
-            #     gui=self.gui,
-            #     **self.clients
-            # )
-
-            #
-            self.experiment_thread = QtCore.QThread()
-            self.experiment_worker = ExperimentWorker(
-                self.experiment,
-                dataset=self.dataset,
-                gui=self.gui,
-                **self.clients
-            )
-            self.experiment_worker.moveToThread(self.experiment_thread)
-            self.experiment_thread.started.connect(self.experiment_worker.run)
-            self.experiment_worker.finished.connect(self.experiment_thread.quit)
-            self.experiment_thread.finished.connect(self.stop)
-            self.experiment_worker.finished.connect(self.experiment_worker.deleteLater)
-            self.experiment_thread.finished.connect(self.experiment_thread.deleteLater)
-            self.experiment_worker.status_flag.connect(self.dataset.interpret_status)
-
-            self.experiment_thread.start()
-            #
-
-            # self.experiment_thread.status_flag.connect(self.dataset.interpret_status)
-            # self.experiment_thread.finished.connect(self.stop)
+            self.start_experiment(self.experiment, self.clients, finished=self.stop, saving=True)
             self.log.update_metadata(
                 exp_start_time=datetime.now().strftime('%Y-%m-%d %H:%M:%S.%f')    # local time, sortable
             )
@@ -452,11 +427,153 @@ class DataTaker:
             # self.experiment_thread.running = False
             self.experiment_worker.running = False
 
+    def start_experiment(self, experiment, clients, finished, saving):
+        """ Runs `experiment` with `clients` on a thread of its own, the update thread
+        redrawing the dataset meanwhile; calls `finished` when the thread has ended.
+        Without `saving`, nothing autosaves. """
+
+        # Run update thread
+        self.update_thread = UpdateThread(
+            autosave=saving and self.gui.autosave.isChecked(),
+            save_time=self.gui.autosave_interval.value()
+        )
+        self.update_thread.data_updated.connect(self.dataset.update)
+        if saving:
+            self.update_thread.save_flag.connect(self.save)
+            self.gui.autosave.toggled.connect(self.update_thread.update_autosave)
+            self.gui.autosave_interval.valueChanged.connect(self.update_thread.update_autosave_interval)
+
+        self.experiment_thread = QtCore.QThread()
+        self.experiment_worker = ExperimentWorker(
+            experiment,
+            dataset=self.dataset,
+            gui=self.gui,
+            **clients
+        )
+        self.experiment_worker.moveToThread(self.experiment_thread)
+        self.experiment_thread.started.connect(self.experiment_worker.run)
+        self.experiment_worker.finished.connect(self.experiment_thread.quit)
+        self.experiment_thread.finished.connect(finished)
+        self.experiment_worker.finished.connect(self.experiment_worker.deleteLater)
+        self.experiment_thread.finished.connect(self.experiment_thread.deleteLater)
+        self.experiment_worker.status_flag.connect(self.dataset.interpret_status)
+
+        self.experiment_thread.start()
+
+    # -- Preview (SEQUENCE_VIEWER_SPEC.md, section 9)
+
+    def preview(self):
+        """ Runs the selected script for one shot on simulated hardware (simulation.SimRig),
+        and shows it in the sequence viewer, which keeps it as the plan for the next runs.
+        Saves nothing: the script's own saves go to a temp folder, deleted afterwards. The
+        real clients are not used. Pressed while a preview runs, stops it. """
+
+        if self.preview_state is not None:
+            self.stop_preview()
+            return
+        if self.busy('preview'):
+            return
+        # A preview's dataset is not one to Run or Save
+        self.dataset = None
+        self.reload_config()
+        if self.config is None:
+            return
+        channels = ChannelInfo.from_config(self.config, self.log)
+        try:
+            rig = simulation.SimRig(self.config['servers'], channels=channels, log=self.log)
+        except Exception as e:
+            self.log.error(f'Preview not possible: {type(e).__name__}: {e}')
+            return
+        folder = tempfile.mkdtemp(prefix='datataker_preview_')
+        self.preview_state = {'rig': rig, 'folder': folder, 'started': time.time(), 'stop_asked': None}
+        self.gui.run.setEnabled(False)
+        self.gui.preview.setText('Stop preview')
+        if self.sequence_viewer is not None:
+            self.sequence_viewer.clear_plan()
+
+        # The script saves where the config says: a copy of it, pointing at the temp folder
+        config = copy.deepcopy(self.config)
+        config['save_path'] = folder
+        self.log.info(f'Preview of {getattr(self, "exp_name", "?")} on simulated hardware, one shot')
+        if not self.set_up_experiment(config, rig.clients, channels, preview=True):
+            self.end_preview()
+            return
+        self.start_sequence_recorder()
+        self.start_experiment(self.preview_experiment, rig.clients, finished=self.end_preview, saving=False)
+        self.preview_state['timer'] = timer = QtCore.QTimer()
+        timer.timeout.connect(self.check_preview)
+        timer.start(PREVIEW_CHECK_MS)
+
+    def preview_experiment(self, **kwargs):
+        """ The script's experiment() once (runs on the experiment thread): an error is logged
+        and ends the preview, which never stops DataTaker """
+        try:
+            self.experiment(**kwargs)
+        except Exception as e:
+            self.log.error(f'Preview: {self.exp_name} failed: {type(e).__name__}: {e}')
+        kwargs['thread'].running = False
+
+    def check_preview(self):
+        """ Ends the preview once its shot is over (GUI thread, on a timer): when the first
+        shot has ended or a second has started, or after PREVIEW_TIMEOUT_S """
+        state = self.preview_state
+        if state is None or state['stop_asked'] is not None:
+            if state is not None and time.time() - state['stop_asked'] > PREVIEW_GRACE_S:
+                # The script ignores thread.running: take the hardware away, so its next call fails
+                self.log.warn(f'Preview: the script has not stopped after {PREVIEW_GRACE_S:g} s; '
+                              f'closing its simulated hardware')
+                state['rig'].close()
+                state['stop_asked'] = np.inf
+            return
+        shots = {}
+        for shot in self.sequence_recorder.snapshot()['shots'] if self.sequence_recorder else []:
+            shots.setdefault(shot['kind'], []).append(shot)
+        shots.pop('free', None)
+        done = any(len(kind) > 1 or not kind[0]['active'] for kind in shots.values())
+        if not done and time.time() - state['started'] > PREVIEW_TIMEOUT_S:
+            self.log.warn(f'Preview: no shot over after {PREVIEW_TIMEOUT_S:g} s; stopping it')
+            done = True
+        if done:
+            self.stop_preview()
+
+    def stop_preview(self):
+        """ Asks the preview's script to stop (thread.running = False), as Stop does a run """
+        state = self.preview_state
+        if state is not None and state['stop_asked'] is None:
+            state['stop_asked'] = time.time()
+            self.experiment_worker.running = False
+
+    def end_preview(self):
+        """ After a preview: keeps its shot as the viewer's plan, closes the simulated
+        hardware, deletes the temp folder, and leaves nothing to Run or Save """
+        state, self.preview_state = self.preview_state, None
+        if state is None:
+            return
+        if 'timer' in state:
+            # The script ran: its shot is the plan
+            state['timer'].stop()
+            self.update_thread.running = False
+            self.update_thread.wait()   # a QThread must not outlive its owner
+            if self.sequence_recorder is not None:
+                self.sequence_recorder.stop()
+                if self.sequence_viewer is not None and self.sequence_viewer.recorder is self.sequence_recorder:
+                    self.sequence_viewer.keep_plan()
+        if self.dataset is not None:
+            # Final redraw: the preview's display stays up until the next Configure
+            self.dataset.update()
+        state['rig'].close()
+        shutil.rmtree(state['folder'], ignore_errors=True)
+        self.dataset = None
+        self.gui.run.setEnabled(True)
+        self.gui.preview.setText('Preview')
+        self.log.info('Preview done; press Configure, then Run')
+
     def stop(self):
         """ Stops the experiment"""
 
         self.gui.run.setStyleSheet('background-color: green')
         self.gui.run.setText('Run')
+        self.gui.preview.setEnabled(True)
         self.log.info('Experiment stopped')
         self.update_thread.running = False
         if self.sequence_recorder is not None:
@@ -475,6 +592,9 @@ class DataTaker:
     def save(self):
         """ Saves data """
 
+        if self.preview_state is not None:
+            self.log.warn('A preview saves nothing.')
+            return
         if self.dataset is None:
             self.log.error('Nothing to save: no experiment is configured.')
             return

@@ -11,7 +11,7 @@ from types import SimpleNamespace
 from unittest import mock
 
 import numpy as np
-from PyQt5 import QtWidgets
+from PyQt5 import QtCore, QtWidgets
 
 from pylabnet.scripts.data_center import sequence_viewer
 from pylabnet.scripts.data_center.sequence_viewer import (
@@ -126,6 +126,37 @@ class RecorderTests(unittest.TestCase):
         advance(recorder, clock, 0.5)
         self.assertEqual([(s.index, s.kind) for s in recorder._shots], [(0, 'step'), (1, 'pattern')])
         self.assertEqual(len(recorder._shots[0].position), 20)
+
+    def test_pattern_followed_over_its_counter(self):
+        """ mot_absorption_imaging.py counts the edges that clock its pattern (PatternClock):
+        both shots start on the same edge, and the pattern is the one drawn. With first=True
+        (a preview's plan) the first such sequence is followed, not the one after it. """
+        recorder, ni, clock = make_recorder()
+        for _ in range(2):
+            ni.arm(demo_pattern(seconds=0.5))
+            ni.start_counter()
+            advance(recorder, clock, 0.4)
+            ni.stop_counter()
+            advance(recorder, clock, 0.4)
+        self.assertEqual(sorted(s.kind for s in recorder._shots), ['pattern', 'pattern', 'step', 'step'])
+        patterns = [s.index for s in recorder._shots if s.kind == 'pattern']
+        last = recorder.snapshot()['shots'][-1]
+        self.assertEqual((last['kind'], last['index']), ('pattern', max(patterns)))
+        first = recorder.snapshot(first=True)['shots'][-1]
+        self.assertEqual((first['kind'], first['index']), ('pattern', min(patterns)))
+
+    def test_pairs_before_the_first_edge(self):
+        """ A counter armed long before its clock starts (the OPX compiles first) reads 0:
+        those polls do not place t = 0 """
+        recorder, ni, clock = make_recorder()
+        ni.start_counter()
+        counter_start = ni.counter_t0
+        advance(recorder, clock, 3.0)
+        ni.counter_t0 = None
+        shot = recorder._shots[0]
+        shot.t_pc += [clock.t + 0.05 * k for k in range(1, 4)]
+        shot.position += [0, 0, 0]
+        self.assertAlmostEqual(shot.t0(), counter_start, delta=1e-3)
 
     def test_unknown_samples_generated(self):
         """ The driver reports samples_generated None when its DAQmx read fails: that poll
@@ -368,6 +399,71 @@ class ViewerTests(unittest.TestCase):
         viewer.close()
 
 
+class PlanTests(unittest.TestCase):
+    """ The planned layer: a preview's shot drawn dashed under the runs that follow """
+
+    def preview_and_run(self):
+        """ A preview writing ao4 and dio1, kept as the plan; the window then follows a run
+        that writes only ao0 """
+        preview, ni, clock = make_recorder()
+        ni.start_counter()
+        advance(preview, clock, 0.1)
+        ni.write('ao4', 0.5)
+        ni.write('dio1', 1)
+        advance(preview, clock, 0.3)
+        ni.stop_counter()
+        advance(preview, clock, 0.1)
+        viewer = SequenceViewer(preview)
+        self.addCleanup(viewer.close)
+        viewer.update_view()
+        self.assertFalse(viewer.show_plan.isEnabled())
+        viewer.keep_plan()
+        run, ni, clock = make_recorder()
+        ni.start_counter()
+        advance(run, clock, 0.2)
+        ni.write('ao0', 0.7)
+        advance(run, clock, 0.1)
+        viewer.set_recorder(run)
+        viewer.update_view()
+        return viewer
+
+    def test_plan_stays_after_rebinding(self):
+        viewer = self.preview_and_run()
+        self.assertTrue(viewer.show_plan.isEnabled())
+        # Rows of the run, and of channels only the plan has
+        self.assertEqual(set(viewer.plots), {'ao0', 'ao4', 'dio1', 'OPX'})
+        x, y = viewer.curves[('ao4', 'plan')].getData()
+        self.assertAlmostEqual(float(x[0]), 0.1, delta=0.03)
+        self.assertAlmostEqual(float(y.max()), 5.0)     # in amps, as the preview drew it
+        self.assertEqual(viewer.plots['ao4'].getAxis('left').labelText, 'MOT COIL 1')
+        self.assertIsNone(viewer.curves[('ao4', 'now')].getData()[0])
+        self.assertAlmostEqual(float(viewer.curves[('ao0', 'now')].getData()[1].max()), 0.7)
+        self.assertEqual(viewer.curves[('ao4', 'plan')].opts['pen'].style(), QtCore.Qt.DashLine)
+        # Labelled: the top row has a legend saying which is which
+        legends = [plot.legend for plot in viewer.plots.values() if plot.legend is not None]
+        self.assertEqual(len(legends), 1)
+        self.assertEqual([label.text for _, label in legends[0].items], ['run', 'preview (plan)'])
+        # A window opened later (DataTaker after the old one was closed) gets it too
+        again = SequenceViewer(viewer.recorder, plan=viewer.plan)
+        self.addCleanup(again.close)
+        again.update_view()
+        self.assertIn(('dio1', 'plan'), again.curves)
+
+    def test_show_preview_toggle_and_clear(self):
+        viewer = self.preview_and_run()
+        viewer.show_plan.setChecked(False)
+        viewer.update_view()
+        self.assertEqual(set(viewer.plots), {'ao0', 'OPX'})
+        self.assertIsNone(viewer.plots['ao0'].legend)      # no plan shown, nothing to tell apart
+        viewer.show_plan.setChecked(True)
+        viewer.update_view()
+        self.assertIn('ao4', viewer.plots)
+        viewer.clear_plan()
+        viewer.update_view()
+        self.assertEqual(set(viewer.plots), {'ao0', 'OPX'})
+        self.assertFalse(viewer.show_plan.isEnabled())
+
+
 class DataTakerHookTests(unittest.TestCase):
     """ The DataTaker methods that wire the recorder in, on a stand-in for the DataTaker """
 
@@ -376,7 +472,7 @@ class DataTakerHookTests(unittest.TestCase):
         from pylabnet.scripts.data_center.take_data import DataTaker
         taker = SimpleNamespace(
             clients={'ni': make_client(FakeNIClient, ni)}, config={}, log=SimpleNamespace(error=print),
-            dataset=SimpleNamespace(), sequence_recorder=None, sequence_viewer=None)
+            dataset=SimpleNamespace(), sequence_recorder=None, sequence_viewer=None, preview_state=None)
         for name in ('create_sequence_recorder', 'start_sequence_recorder', 'save_sequence'):
             setattr(taker, name, getattr(DataTaker, name).__get__(taker))
         return taker

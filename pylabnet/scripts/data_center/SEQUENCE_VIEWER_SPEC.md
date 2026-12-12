@@ -23,6 +23,7 @@ the present sequence time.
   row of the setpoint they read back (`MOT_COIL_*_AO`), in amps via
   `channels.CHANNEL_SCALES`.
 - **OPX row(s)**: what the OPX plays, e.g. "clock 100 kHz, running".
+- **The plan**: the shot of the last Preview (§9), dashed under the live traces.
 
 Circuits (X-band) runs are out of scope.
 
@@ -152,6 +153,11 @@ quantum machine.
   so memory stays bounded on long runs. `monitor.npz` holds both.
 - Shots are decided once per poll round from ALL clients' answers together, never per
   client (a card with no pattern or no counter says nothing about the others).
+- The viewer follows the shot that started last. Shots of two kinds that start within
+  `SAME_START_S` (0.1 s) of each other are one sequence, e.g. a pattern and a counter on
+  the clock that plays it (the `PatternClock` of `mot_absorption_imaging.py`): the pattern,
+  known in full when armed, is followed. A step shot's start (t0) is fit from the
+  (count, t_pc) pairs with count > 0; a pair from before the first edge only bounds it.
 - Writes and monitor data outside any shot (no sequence clock, no pattern, e.g.
   `mot_coils.py`) are still shown, on a free-running time axis from the start of Run.
 - `save(folder)` writes `folder/sequence/`: `record_<id>.npz` per record
@@ -163,6 +169,9 @@ quantum machine.
   `dataset.sequence_recorder`; starts it at Run, stops it at Stop; its own Save calls
   `recorder.save(<folder of that save>)`. The window opens at Run when any client
   supports it, and can be closed.
+- A **Preview** button next to Configure runs the selected script for one shot on
+  simulated hardware (§9). Disabled while a run is in progress; Run is disabled during a
+  preview, and pressing Preview again stops it.
 - Labels and scales: the DataTaker config may name a module,
   `"sequence_viewer": {"channels_module": "atoms_circuits_lib.channels"}`, reloaded
   at Configure. Label = constant name whose value is the line name, with its suffix
@@ -174,6 +183,63 @@ quantum machine.
   its setpoint's row, so both read in the same unit (A).
 - Run-folder scripts: `atoms_circuits_lib.display_slide.publish_display(ds, …)` calls
   `ds.sequence_recorder.save(folder)` (if the dataset has one) before it publishes.
+
+## 9. Preview
+
+DataTaker's **Preview** runs the selected script once on simulated hardware, to see a
+sequence before running it on the rig. The real clients are never used. It saves nothing.
+
+**Steps.** Preview reloads the config and builds a `simulation.SimRig` from its server
+list; a server it cannot simulate stops the preview with an error naming it. It makes a
+temp folder, a fresh dataset (`dataset.preview = True`) from a copy of the config whose
+`save_path` is that folder, and runs `configure()` and `experiment()` exactly as
+Configure and Run do (same code path), with the rig's clients in place of the real ones,
+the recorder polling the rig's clients and the viewer showing that recorder. Afterwards:
+the recorder stops, the rig is closed, the temp folder deleted, `self.dataset = None`
+(Save does nothing), and the log says "Preview done; press Configure, then Run". A script
+error is logged and ends the preview; DataTaker keeps running.
+
+**One shot.** A timer (100 ms) watches the recorder's shots ('free' ones ignored): when
+the first shot has ended or a second has started, `thread.running = False`, as Stop does.
+The preview also ends when `experiment()` returns, and after `PREVIEW_TIMEOUT_S` (180 s)
+with a warning. A script that ignores `thread.running` for `PREVIEW_GRACE_S` (10 s) more
+has its simulated hardware closed, so its next call fails.
+
+**Simulated rig** (`simulation.py`), clients `{'<type>_<config>': client}` as DataTaker
+names them, each a real `Client` class talking to the real `Service` over rpyc carried in
+memory (no socket); `type(client)(host, port)` reconnects, as the recorder does (§7).
+
+- `nidaqmx`: the real NI `Driver` on a fake DAQmx (`SimTask`). The device name comes from
+  the device config (`configs/devices/nidaqmx/<config>.json`); missing: error.
+- `OPX`: the real OPX `Driver` with `QuantumMachinesManager` mocked; `execute()` makes a
+  `SimJob` from the OPX record (§6). Nothing connects to the OPX.
+- Cameras (every type served by the shared camera `Client`, e.g. `flir_camera`,
+  `arducam_camera`): one `SimCamera`, flat noisy frames about one exposure apart (at most
+  20 fps), the `get_info()` keys the camera code reads.
+- Any other type: refused.
+
+**Clock rules.** One `VirtualClock` for the whole rig, in real time (`time.time()`):
+
+- An OPX job whose record has `clock_rate_hz` starts it (a finite loop: that many edges).
+  It stops when the job is halted, when the next job is executed (opening a machine
+  closes the previous one), or when the rig is closed. The first edge is at the start.
+- An output task clocked from it (source `PFI0` or `PXI_Trig7`) generates one sample per
+  edge from `max(task start, clock start)`, only while the clock runs; an internally
+  clocked task generates at its own rate from its own start. Untimed writes take effect
+  at once. `total_samp_per_chan_generated` follows these rules, and `wait_until_done(timeout)`
+  blocks until the buffer is generated, else raises `DaqError` as DAQmx does (-200560).
+- A counter on a clock terminal counts the clock's edges since the task started.
+- Continuous AI reads block in real time. A `COIL_MONITORS` input reads its setpoint's
+  last untimed write back, `V_ai = V_ao * scale_ao / scale_ai` (`CHANNEL_SCALES`), plus
+  1 mV noise; other inputs read ~0 V.
+
+**The plan.** When a preview ends, the viewer keeps that preview's first shot, per row and
+in sequence time, as the plan. It is drawn dashed (alpha 140) under the live traces of the
+runs that follow, with a legend in the top row ("run", "preview (plan)"); channels only the
+plan has get rows of their own. It stays when the window follows a new recorder (the next
+Configure and Run) and when the window is reopened, until the next preview clears it. A
+"Show preview" toolbar toggle hides it. Writes before the shot's start (t = 0) are not part
+of a step shot, so they are not in the plan either.
 
 ## 8. Rules for everyone
 
