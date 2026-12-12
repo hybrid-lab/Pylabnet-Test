@@ -67,6 +67,10 @@ A plain dict (pickled over RPC like the rest of the NI service):
   `Driver._map_do_channel`.
 - The clock dummy task of `arm_clock()` is NOT a record (it is not an output anyone uses).
 - Only output stacks ("ao", "do") make records. One record per device per `arm()`.
+- An output stack of one sample per channel is not timed (no sample rate): its values are
+  reported as events (§4), not as a record.
+- If AO and DO in one `arm()` differ in rate or length, the record keeps AO (the stack
+  whose position is tracked) and logs a warning.
 
 ## 4. NI service methods (new)
 
@@ -79,8 +83,8 @@ for more than one DAQmx property read. Driver state they touch is guarded by one
 | `get_sequence_record(since_id=None)` | The latest record (§3), or `None` if its id equals `since_id` or there is none. |
 | `get_output_position()` | `{"device", "t_pc", "pattern": {"id", "samples_generated", "n_samples", "running"} or None, "counters": {name: count}}`. `samples_generated` = `out_stream.total_samp_per_chan_generated` of the armed AO (else DO) task; `running` = that task is armed and not done. `counters` = every counter running in continuous mode (`start_counting`), e.g. `{"sequence_clock": 512345}`. |
 | `get_events(since_seq=0)` | `{"next": int, "events": [...]}`: static writes with `seq >= since_seq`. |
-| `start_monitor(channels, rate_hz=1000.0)` | Starts (or keeps, if already running with the same channels and rate) one continuous AI task on `channels` (e.g. `["ai0", "ai1"]`). Samples at 10 x `rate_hz` on the onboard clock and keeps block means at `rate_hz` in a ring buffer of the last 10 min. |
-| `get_monitor_data(since_index=0)` | `{"channels", "rate_hz", "t0_pc", "start_index", "data"}`: `data` is float64 (n_channels, n) volts from absolute sample `start_index`; sample `k` is at `t0_pc + k / rate_hz`. |
+| `start_monitor(channels, rate_hz=1000.0)` | Starts (or keeps, if already running with the same channels and rate) one continuous AI task on `channels` (e.g. `["ai0", "ai1"]`). Samples at 10 x `rate_hz` on the onboard clock and keeps block means at `rate_hz` in a ring buffer of the last 10 min. Returns once the first mean is in (else raises), so `read_monitor()` right after works. |
+| `get_monitor_data(since_index=0)` | `{"channels", "rate_hz", "t0_pc", "start_index", "data"}`: `data` is float64 (n_channels, n) volts from absolute sample `start_index`; sample `k` is at `t0_pc + k / rate_hz`. `None` if no monitor exists. |
 | `read_monitor()` | `{channel: volts}`, mean of the last 10 ms. Raises if no monitor runs. |
 | `stop_monitor()` | Stops and closes the AI task. Safe to call when none runs. |
 
@@ -92,7 +96,7 @@ Ring buffer, last 10 000 events.
 **Monitor and other AI use.** A card has one AI timing engine. If the driver must run
 another AI task on that card (immediate `get_ai_voltage`, or an armed "ai" stack), it
 stops the monitor first, logs it once, and restarts it with the same settings after
-that task is closed.
+that task is closed. The history is kept across the pause; the paused stretch reads as NaN.
 
 ## 5. Coils (atoms-circuits-scripts, `atoms_circuits_lib/coils.py`)
 
