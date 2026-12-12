@@ -1,7 +1,5 @@
 """Offline tests of the OPX sequence record, job status and open_qm helper; no OPX is contacted."""
 
-from pylabnet.network.client_server.OPX import Service
-from pylabnet.hardware.quantum_machines import OPX
 from pathlib import Path
 import importlib.util
 import sys
@@ -25,6 +23,10 @@ if importlib.util.find_spec("qualang_tools") is None:
                         ("qualang_tools.units", {"unit": _Units})):
         sys.modules[name] = types.ModuleType(name)
         vars(sys.modules[name]).update(attrs)
+
+# Imported here, after the stand-ins, because OPX.py imports the config module at once
+OPX = importlib.import_module("pylabnet.hardware.quantum_machines.OPX")
+Service = importlib.import_module("pylabnet.network.client_server.OPX").Service
 
 
 class SequenceRecordTests(unittest.TestCase):
