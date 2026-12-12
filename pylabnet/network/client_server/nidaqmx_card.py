@@ -317,6 +317,29 @@ class Service(ServiceBase):
     def exposed_read_count(self, name):
         return self._module.read_count(name)
 
+    # ---- Sequence viewer ----
+    def exposed_get_sequence_record(self, since_id=None):
+        return pickle.dumps(self._module.get_sequence_record(since_id=since_id))
+
+    def exposed_get_output_position(self):
+        return pickle.dumps(self._module.get_output_position())
+
+    def exposed_get_events(self, since_seq=0):
+        return pickle.dumps(self._module.get_events(since_seq=int(since_seq)))
+
+    def exposed_start_monitor(self, channels_pickle, rate_hz=1000.0):
+        channels = pickle.loads(channels_pickle)
+        return self._module.start_monitor(channels=channels, rate_hz=float(rate_hz))
+
+    def exposed_get_monitor_data(self, since_index=0):
+        return pickle.dumps(self._module.get_monitor_data(since_index=int(since_index)))
+
+    def exposed_read_monitor(self):
+        return pickle.dumps(self._module.read_monitor())
+
+    def exposed_stop_monitor(self):
+        return self._module.stop_monitor()
+
 
 # =======================
 # Client (client-side API)
@@ -482,6 +505,40 @@ class Client(ClientBase):
     def read_count(self, name):
         """Edges counted so far by a counter started with start_counting."""
         return self._service.exposed_read_count(name)
+
+    # ---- Sequence viewer ----
+    def get_sequence_record(self, since_id=None):
+        """The latest pattern armed on this card (a dict, see
+        SEQUENCE_VIEWER_SPEC.md section 3), or None if there is none or its id
+        is since_id."""
+        return pickle.loads(self._service.exposed_get_sequence_record(since_id=since_id))
+
+    def get_output_position(self):
+        """{"device", "t_pc", "pattern": {"id", "samples_generated",
+        "n_samples", "running"} or None, "counters": {name: count}}."""
+        return pickle.loads(self._service.exposed_get_output_position())
+
+    def get_events(self, since_seq=0):
+        """{"next": int, "events": [...]}: static writes with seq >= since_seq."""
+        return pickle.loads(self._service.exposed_get_events(since_seq=since_seq))
+
+    def start_monitor(self, channels, rate_hz=1000.0):
+        """Keep reading AI channels (e.g. ["ai0", "ai1"]) in the background,
+        as means at rate_hz for the last 10 min."""
+        return self._service.exposed_start_monitor(
+            channels_pickle=pickle.dumps(list(channels)), rate_hz=rate_hz)
+
+    def get_monitor_data(self, since_index=0):
+        """{"channels", "rate_hz", "t0_pc", "start_index", "data"}, or None if
+        no monitor was started; data is (n_channels, n) volts."""
+        return pickle.loads(self._service.exposed_get_monitor_data(since_index=since_index))
+
+    def read_monitor(self):
+        """{channel: volts}, mean of the last 10 ms. Raises if no monitor runs."""
+        return pickle.loads(self._service.exposed_read_monitor())
+
+    def stop_monitor(self):
+        return self._service.exposed_stop_monitor()
 
     def not_use_OPX_clock(self):
         return self._service.exposed_not_use_OPX_clock()
