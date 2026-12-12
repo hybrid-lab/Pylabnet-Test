@@ -543,7 +543,6 @@ class SaveTests(_StepRig):
         self.assertTrue(np.all(np.diff(monitor['t_pc']) > 0))
         np.testing.assert_allclose(np.nanmean(monitor['data'], axis=1), [0.45, 1.45])
 
-    @unittest.expectedFailure
     def test_opx_record_saved_as_json(self):
         """ FINDING: the OPX Service returns its record as a plain dict, so over rpyc the
         recorder holds a netref (the NI Service pickles). Saved meta gets the nested
@@ -555,7 +554,6 @@ class SaveTests(_StepRig):
         self.assertIsInstance(meta['elements'], dict)
         self.assertIsInstance(meta['program'], list)
 
-    @unittest.expectedFailure
     def test_save_after_stop(self):
         """ FINDING: DataTaker stops the recorder at Stop (closing its connections) and saves
         at Save. The OPX record is a netref on a closed connection by then: save() raises on

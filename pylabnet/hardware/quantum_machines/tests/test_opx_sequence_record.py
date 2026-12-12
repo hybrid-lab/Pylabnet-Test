@@ -1,6 +1,7 @@
 """Offline tests of the OPX sequence record, job status and open_qm helper; no OPX is contacted."""
 
 from pathlib import Path
+import pickle
 import importlib.util
 import sys
 import types
@@ -57,7 +58,7 @@ class SequenceRecordTests(unittest.TestCase):
         self.assertEqual(rec["source"], "opx")
         self.assertIsNone(self.driver.get_sequence_record(since_id=rec["id"]))
         self.assertEqual(self.driver.get_job_status(), {"id": "job1", "running": True, "status": "running"})
-        self.assertEqual(self.qmm.open_qm.call_args[1], {"close_other_machines": False})
+        self.assertEqual(self.qmm.open_qm.call_args[1], {"close_other_machines": True})
 
     def test_same_program_same_id(self):
         self.clock()
@@ -93,8 +94,8 @@ class SequenceRecordTests(unittest.TestCase):
         self.assertEqual(self.driver.get_job_status(), {"id": None, "running": False, "status": "none"})
         service = Service()
         service.assign_module(self.driver)
-        self.assertIsNone(service.exposed_get_sequence_record())
-        self.assertEqual(service.exposed_get_job_status()["status"], "none")
+        self.assertIsNone(pickle.loads(service.exposed_get_sequence_record()))
+        self.assertEqual(pickle.loads(service.exposed_get_job_status())["status"], "none")
 
 
 if __name__ == "__main__":

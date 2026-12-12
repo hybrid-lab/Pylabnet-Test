@@ -1,3 +1,5 @@
+import pickle
+
 from pylabnet.network.core.service_base import ServiceBase
 from pylabnet.network.core.client_base import ClientBase
 from pylabnet.hardware.quantum_machines.OPXdriverConfigmultelemsperchannel import default_amplitude, default_digital_pulse, default_frequency, default_length, default_measure_pulse, default_smearing, default_time_of_flight
@@ -168,11 +170,13 @@ class Service(ServiceBase):
     def exposed_while_(self, var_name, operator, threshold):
         return self._module.while_(var_name, operator, threshold)
 
+    # Pickled, as the NI service does: a plain dict would reach the client as a reference
+    # into this server, which breaks once the client's connection is closed
     def exposed_get_sequence_record(self, since_id=None):
-        return self._module.get_sequence_record(since_id=since_id)
+        return pickle.dumps(self._module.get_sequence_record(since_id=since_id))
 
     def exposed_get_job_status(self):
-        return self._module.get_job_status()
+        return pickle.dumps(self._module.get_job_status())
 
 
 class Client(ClientBase):
@@ -365,7 +369,7 @@ class Client(ClientBase):
         return self._service.exposed_while_(var_name, operator, threshold)
 
     def get_sequence_record(self, since_id=None):
-        return self._service.exposed_get_sequence_record(since_id=since_id)
+        return pickle.loads(self._service.exposed_get_sequence_record(since_id=since_id))
 
     def get_job_status(self):
-        return self._service.exposed_get_job_status()
+        return pickle.loads(self._service.exposed_get_job_status())

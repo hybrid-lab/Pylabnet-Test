@@ -56,8 +56,14 @@ class Driver:
         self._job = None
 
     def _open_qm(self):
-        """Open a quantum machine for `config` without closing other programs' machines on the shared OPX1000."""
-        return self.qmm.open_qm(config, close_other_machines=False)
+        """Open a quantum machine for `config`, the one place every call here opens one.
+
+        close_other_machines=True is qm-qua's "close if needed": the server closes only the
+        machines that use the same ports, i.e. this driver's own previous machine. Machines
+        on other ports (e.g. the X-band toolkit on the MW-FEM) stay open. False would close
+        nothing, so the previous machine would keep its ports and every later call here
+        would be refused."""
+        return self.qmm.open_qm(config, close_other_machines=True)
 
     def _check_opx1000(self):
         """Refuse anything but an OPX1000 with an LF-FEM in the configured slot."""
@@ -927,7 +933,8 @@ def _collect_elements(stack, used):
         if kind in ("play", "measure", "measure_demod", "measure_demod_iq", "update_freq"):
             used.add(op[1])
         elif kind in ("wait", "align"):
-            used.update(op[2] if kind == "wait" else op[1] or [])
+            # A wait with no elements (delay(length)) waits on all of them: nothing to add
+            used.update((op[2] if kind == "wait" else op[1]) or [])
         elif kind.startswith("if_"):
             _collect_elements(op[3], used)
             _collect_elements(op[4], used)
