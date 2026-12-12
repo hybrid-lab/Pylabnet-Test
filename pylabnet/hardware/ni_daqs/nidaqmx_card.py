@@ -22,6 +22,9 @@ Backwards compatibility:
 - execute() is still available; it now uses arm()+finalize() internally.
 """
 
+import collections
+import hashlib
+import threading
 import time
 from dataclasses import dataclass
 from typing import Any, Dict, List, Optional, Sequence, Union
@@ -57,6 +60,9 @@ class _ArmedHandle:
     tasks: Dict[str, nidaqmx.Task]
     compiled: Dict[str, Dict[str, Any]]
     meta: Dict[str, Any]
+    # True when arm() paused the AI monitor for this handle's "ai" task;
+    # finalize() restarts it once that task is closed.
+    monitor_paused: bool = False
 
 
 # -----------------------------
@@ -100,6 +106,11 @@ class Driver:
     DEFAULT_CLOCK_MASTER_DEV = "PXI1Slot2"
     DEFAULT_CLOCK_SOURCE = "/PXI1Slot2/PFI0"
     DEFAULT_CLOCK_EXPORT_LINE = "PXI_Trig7"
+
+    # Static writes kept for the sequence viewer (get_events).
+    EVENT_HISTORY = 10000
+    # How long start_monitor() waits for the first mean, beyond one read.
+    MONITOR_FIRST_DATA_S = 0.2
 
     def __init__(self, device_name: str, logger=None, dummy: bool = False):
         self.dev = device_name
@@ -156,6 +167,24 @@ class Driver:
 
         # Auto-labeling for read ops
         self._result_counter: int = 0
+
+        # Sequence viewer state. The server answers every request on its own
+        # thread, so the viewer polls this while the experiment arms and
+        # finalizes; everything below is guarded by _view_lock.
+        self._view_lock = threading.Lock()
+        self._record: Optional[Dict[str, Any]] = None
+        # The most recently armed timed output: {"handle", "key", "id",
+        # "n_samples", "regeneration"}; None once finalize() closes it.
+        self._output: Optional[Dict[str, Any]] = None
+        self._events = collections.deque(maxlen=self.EVENT_HISTORY)
+        self._next_seq: int = 0
+        self._continuous_counters = set()
+        self._monitor: Optional[_AiMonitor] = None
+        # Starting, stopping and pausing the monitor wait on its reader thread,
+        # which needs _view_lock to store data, so they are serialized by a
+        # lock of their own instead.
+        self._monitor_ctl = threading.Lock()
+        self._monitor_pauses: int = 0
 
     # ---------------------------------------------------------------------
     # Stack control
@@ -306,6 +335,15 @@ class Driver:
             if m:
                 dio = int(m.group(1))
                 return f"port{dio // 8}/line{dio % 8}"
+        return do_channel
+
+    @staticmethod
+    def _unmap_do_channel(do_channel):
+        """Inverse of _map_do_channel: port{p}/line{l} -> "dio{8p + l}", the name
+        the sequence viewer and channels.py use. Anything else is returned as is."""
+        m = re.fullmatch(r"port(\d+)/line(\d+)", str(do_channel).strip().lower())
+        if m:
+            return f"dio{8 * int(m.group(1)) + int(m.group(2))}"
         return do_channel
 
     def write_static(
@@ -501,13 +539,26 @@ class Driver:
         Invalidates EVERY task on the card, including any this driver still
         thinks is armed, so treat outstanding handles as dead afterwards.
         """
-        nidaqmx.system.device.Device(name=self.dev).reset_device()
+        # The monitor's AI task dies with the reset like every other, so it is
+        # stopped first and started again afterwards.
+        self._pause_monitor()
+        try:
+            with self._view_lock:
+                self._output = None
+                self._continuous_counters.clear()
+            nidaqmx.system.device.Device(name=self.dev).reset_device()
+        finally:
+            self._resume_monitor()
         self.log.info(f"[NI] {self.dev} reset; all tasks on it are now invalid")
 
-    def arm(self, regeneration: bool = False) -> _ArmedHandle:
+    def arm(self, regeneration: bool = False, record: bool = True) -> _ArmedHandle:
         """
         Compile stacks -> create tasks -> configure -> write buffers -> START tasks (arm them).
         Does NOT wait for completion and does NOT close tasks.
+
+        :param record: publish what was armed to the sequence viewer (record,
+            position, events). arm_clock() turns it off: its dummy task is not
+            an output anyone uses.
         """
         self.adding_to_stack = False
 
@@ -517,18 +568,36 @@ class Driver:
             self.clear_stack()
             return _ArmedHandle(tasks={}, compiled=compiled, meta={"compiled": {}})
 
-        tasks, meta = self._build_tasks_from_compiled(compiled, regeneration=regeneration)
-        start_order = [k for k in ("ai", "di", "ao", "do") if k in tasks]
+        # The card has one AI timing engine, so an "ai" stack cannot run
+        # beside the monitor.
+        monitor_paused = bool(compiled["ai"]["channels"]) and self._pause_monitor()
         try:
-            for k in start_order:
-                tasks[k].start()
+            tasks, meta = self._build_tasks_from_compiled(compiled, regeneration=regeneration)
+            start_order = [k for k in ("ai", "di", "ao", "do") if k in tasks]
+            try:
+                for k in start_order:
+                    tasks[k].start()
+            except Exception:
+                # Same reasoning as _build_tasks_from_compiled: a task that failed
+                # to start still owns its lines, and so do the ones already started.
+                _close_tasks(tasks.values())
+                raise
         except Exception:
-            # Same reasoning as _build_tasks_from_compiled: a task that failed
-            # to start still owns its lines, and so do the ones already started.
-            _close_tasks(tasks.values())
+            if monitor_paused:
+                self._resume_monitor()
             raise
+        armed_at = time.time()
 
-        return _ArmedHandle(tasks=tasks, compiled=compiled, meta=meta)
+        handle = _ArmedHandle(tasks=tasks, compiled=compiled, meta=meta,
+                              monitor_paused=monitor_paused)
+        if record:
+            try:
+                self._publish_armed(handle, regeneration, armed_at)
+            except Exception as exc:
+                # The viewer is a bystander: a run must never fail because it
+                # could not be shown.
+                self.log.warn(f"[NI] {self.dev} sequence record failed: {exc!r}")
+        return handle
 
     def finalize(
         self,
@@ -567,8 +636,13 @@ class Driver:
 
         finally:
             if close:
+                # Forget it first, so a position poll never reads a closed task.
+                self._forget_output(handle)
                 _close_tasks(tasks.values())
                 self.clear_stack()
+                if handle.monitor_paused:
+                    handle.monitor_paused = False
+                    self._resume_monitor()
 
         outputs["_meta"] = handle.meta
         return outputs
@@ -615,6 +689,7 @@ class Driver:
                 task.write(buf.tolist(), auto_start=True)
             else:
                 task.write(float(buf[0]), auto_start=True)
+                self._record_event(ao_channel, buf[0])
 
     def _do_write_now(
         self,
@@ -641,6 +716,7 @@ class Driver:
                 task.write(buf.tolist(), auto_start=True)
             else:
                 task.write(bool(buf[0]), auto_start=True)
+                self._record_event(self._unmap_do_channel(do_channel), buf[0])
 
     def _ai_read_now(
         self,
@@ -651,17 +727,22 @@ class Driver:
         sample_rate: float,
     ) -> List[float]:
         channel = self._gen_ch_path(ai_channel)
-        with nidaqmx.Task() as task:
-            task.ai_channels.add_ai_voltage_chan(channel)
-            task.ai_channels[0].ai_rng_high = float(max_range)
-            task.ai_channels[0].ai_rng_low = -float(max_range)
-            if num_samples > 1:
-                task.timing.cfg_samp_clk_timing(
-                    rate=float(sample_rate),
-                    sample_mode=AcquisitionType.FINITE,
-                    samps_per_chan=int(num_samples),
-                )
-            return task.read(number_of_samples_per_channel=int(num_samples))
+        # The card has one AI timing engine; the monitor must give it up.
+        self._pause_monitor()
+        try:
+            with nidaqmx.Task() as task:
+                task.ai_channels.add_ai_voltage_chan(channel)
+                task.ai_channels[0].ai_rng_high = float(max_range)
+                task.ai_channels[0].ai_rng_low = -float(max_range)
+                if num_samples > 1:
+                    task.timing.cfg_samp_clk_timing(
+                        rate=float(sample_rate),
+                        sample_mode=AcquisitionType.FINITE,
+                        samps_per_chan=int(num_samples),
+                    )
+                return task.read(number_of_samples_per_channel=int(num_samples))
+        finally:
+            self._resume_monitor()
 
     def _di_read_now(
         self,
@@ -724,13 +805,242 @@ class Driver:
         return name
 
     def start_timed_counter(self, name): self.counters[name].start()
-    def stop_timed_counter(self, name): self.counters[name].terminate_counting()
-    def close_timed_counter(self, name): self.counters[name].close()
+
+    def stop_timed_counter(self, name):
+        self._forget_continuous_counter(name)
+        self.counters[name].terminate_counting()
+
+    def close_timed_counter(self, name):
+        self._forget_continuous_counter(name)
+        self.counters[name].close()
+
     def get_count(self, name): return int(self.counters[name].count)
 
     # Free-running use of the same counters: count from start until closed, read at any time
-    def start_counting(self, name): self.counters[name].start_continuous()
+    def start_counting(self, name):
+        self.counters[name].start_continuous()
+        with self._view_lock:
+            self._continuous_counters.add(name)
+
     def read_count(self, name): return int(self.counters[name].read())
+
+    def _forget_continuous_counter(self, name):
+        # Under the lock, so get_output_position() never reads a stopped or
+        # closed counter.
+        with self._view_lock:
+            self._continuous_counters.discard(name)
+
+    # ---------------------------------------------------------------------
+    # Sequence viewer: what was armed, where it is, static writes, AI monitor
+    # ---------------------------------------------------------------------
+
+    def _publish_armed(self, handle: _ArmedHandle, regeneration: bool, armed_at: float) -> None:
+        """Publish freshly started output tasks to the viewer.
+
+        Timed outputs become the pattern record and the position to follow.
+        A one-sample output is not timed at all (its value goes out when the
+        task starts), so it is reported like the static write it is.
+        """
+        timed = []
+        for key in ("ao", "do"):
+            info = handle.compiled[key]
+            if key not in handle.tasks or info["write_buffer"] is None:
+                continue
+            if info["total_samples"] > 1:
+                timed.append(key)
+            else:
+                for name, row in _named_output_rows(info, key).items():
+                    self._record_event(name, row[0])
+        if not timed:
+            return
+
+        # Position follows the AO task if any, else the DO task.
+        key = timed[0]
+        info = handle.compiled[key]
+        n_samples = int(info["total_samples"])
+        sample_rate = float(info["sample_rate"])
+        output = {"handle": handle, "key": key, "id": None,
+                  "n_samples": n_samples, "regeneration": bool(regeneration)}
+        with self._view_lock:
+            self._output = output
+
+        channels = {}
+        for k in timed:
+            other = handle.compiled[k]
+            if int(other["total_samples"]) != n_samples or float(other["sample_rate"]) != sample_rate:
+                # One record has one time base; a stack on another one cannot
+                # be drawn on it honestly.
+                self.log.warn(f"[NI] {self.dev} {k} runs on its own time base; "
+                              f"left out of the sequence record")
+                continue
+            for name, row in _named_output_rows(other, k).items():
+                channels[name] = _change_points(row)
+
+        digest = hashlib.sha1(repr((self.dev, sample_rate, n_samples)).encode())
+        for name in sorted(channels):
+            digest.update(name.encode())
+            digest.update(channels[name]["index"].tobytes())
+            digest.update(channels[name]["value"].tobytes())
+        record = {
+            "id": digest.hexdigest()[:12],
+            "source": "ni",
+            "device": self.dev,
+            "armed_at": armed_at,
+            "sample_rate": sample_rate,
+            "n_samples": n_samples,
+            "regeneration": bool(regeneration),
+            "clock_source": self._sample_clock_source(info),
+            "channels": channels,
+        }
+        with self._view_lock:
+            self._record = record
+            output["id"] = record["id"]
+
+    def _forget_output(self, handle: _ArmedHandle) -> None:
+        with self._view_lock:
+            if self._output is not None and self._output["handle"] is handle:
+                self._output = None
+
+    def _record_event(self, channel: str, value) -> None:
+        """Log a single-value write that has just succeeded."""
+        with self._view_lock:
+            self._events.append({"seq": self._next_seq, "t_pc": time.time(),
+                                 "device": self.dev, "channel": str(channel),
+                                 "value": float(value)})
+            self._next_seq += 1
+
+    def get_sequence_record(self, since_id: Optional[str] = None) -> Optional[Dict[str, Any]]:
+        """The latest pattern record, or None if there is none or its id is since_id."""
+        with self._view_lock:
+            record = self._record
+        if record is None or record["id"] == since_id:
+            return None
+        return record
+
+    def get_output_position(self) -> Dict[str, Any]:
+        """Samples generated by the armed output, and the continuous counts."""
+        # Held across the reads: finalize() and close_timed_counter() take the
+        # lock before closing, so nothing read here is closed underneath us.
+        with self._view_lock:
+            pattern = None
+            if self._output is not None:
+                out = self._output
+                task = out["handle"].tasks[out["key"]]
+                try:
+                    generated = int(task.out_stream.total_samp_per_chan_generated)
+                    # Derived from the count rather than asking DAQmx again: a
+                    # finite task is done once it has generated every sample, a
+                    # regenerating one never is.
+                    running = out["regeneration"] or generated < out["n_samples"]
+                except Exception:
+                    generated, running = None, False
+                pattern = {"id": out["id"], "samples_generated": generated,
+                           "n_samples": out["n_samples"], "running": running}
+            t_pc = time.time()
+
+            counters = {}
+            for name in sorted(self._continuous_counters):
+                try:
+                    counters[name] = self.read_count(name)
+                except Exception:
+                    pass
+        return {"device": self.dev, "t_pc": t_pc, "pattern": pattern, "counters": counters}
+
+    def get_events(self, since_seq: int = 0) -> Dict[str, Any]:
+        """Static writes with seq >= since_seq, and the seq the next one will get."""
+        with self._view_lock:
+            events = [dict(e) for e in self._events if e["seq"] >= since_seq]
+            return {"next": self._next_seq, "events": events}
+
+    def start_monitor(self, channels: Sequence[str], rate_hz: float = 1000.0) -> None:
+        """Keep reading `channels` (e.g. ["ai0", "ai1"]) in the background.
+
+        Samples at 10 x rate_hz on the on-board clock and keeps means at
+        rate_hz for the last 10 min. A monitor already running with the same
+        channels and rate is left alone, history and all.
+
+        Returns once the first mean is in, so read_monitor() straight after
+        works; raises if none arrives within MONITOR_FIRST_DATA_S plus the
+        length of one read.
+        """
+        channels = [str(c) for c in channels]
+        rate_hz = float(rate_hz)
+        with self._monitor_ctl:
+            mon = self._monitor
+            same = mon is not None and mon.channels == channels and mon.rate_hz == rate_hz
+            if same and (mon.running or self._monitor_pauses > 0):
+                return
+            if not same:
+                if mon is not None:
+                    mon.stop()
+                    self._monitor = None
+                mon = _AiMonitor(
+                    [self._gen_ch_path(c) for c in channels], channels, rate_hz,
+                    lock=self._view_lock, log=self.log,
+                )
+                self._monitor = mon
+                if self._monitor_pauses > 0:
+                    # Another AI task holds the card; _resume_monitor() starts
+                    # it, and read_monitor() waits for its first means.
+                    return
+            # New, or the same one stopped on an error: carry on in its history.
+            mon.start()
+            if not mon.wait_for_data(self.MONITOR_FIRST_DATA_S + mon.read_period_s):
+                mon.stop()
+                self._monitor = None
+                raise RuntimeError(
+                    f"AI monitor on {self.dev} {channels} produced no data: "
+                    f"{mon.error or 'timed out'}")
+        self.log.info(f"[NI] {self.dev} monitor on {channels} at {rate_hz:g} Hz")
+
+    def stop_monitor(self) -> None:
+        """Stop and close the monitor task. Safe to call when none runs."""
+        with self._monitor_ctl:
+            mon, self._monitor = self._monitor, None
+            if mon is not None:
+                mon.stop()
+
+    def get_monitor_data(self, since_index: int = 0) -> Optional[Dict[str, Any]]:
+        """Monitor means from absolute sample since_index on; None if no monitor."""
+        mon = self._monitor
+        if mon is None:
+            return None
+        return mon.get_data(since_index)
+
+    def read_monitor(self) -> Dict[str, float]:
+        """{channel: volts}, the mean of the last 10 ms. Raises if no monitor runs."""
+        mon = self._monitor
+        if mon is None:
+            raise RuntimeError(f"No AI monitor runs on {self.dev}; call start_monitor() first")
+        if mon.error is not None and not mon.running:
+            raise RuntimeError(f"AI monitor on {self.dev} stopped: {mon.error}")
+        return mon.read_latest(window_s=0.01)
+
+    def _pause_monitor(self) -> bool:
+        """Stop the monitor for another AI task. Pair every call with
+        _resume_monitor(); nested pauses restart it once the last one ends."""
+        with self._monitor_ctl:
+            self._monitor_pauses += 1
+            mon = self._monitor
+            if self._monitor_pauses == 1 and mon is not None and mon.running:
+                if not mon.pause_logged:
+                    mon.pause_logged = True
+                    self.log.info(f"[NI] {self.dev} monitor paused while another AI "
+                                  f"task runs, and restarted after it (logged once)")
+                mon.stop()
+        return True
+
+    def _resume_monitor(self) -> None:
+        with self._monitor_ctl:
+            self._monitor_pauses = max(0, self._monitor_pauses - 1)
+            mon = self._monitor
+            if self._monitor_pauses == 0 and mon is not None and not mon.running:
+                try:
+                    mon.start()
+                except Exception as exc:
+                    # The AI task that needed the card has already done its
+                    # job; failing it now over the monitor would be wrong.
+                    self.log.warn(f"[NI] {self.dev} monitor did not restart: {exc!r}")
 
     # ---------------------------------------------------------------------
     # Compiler + timing config (unchanged except kept as in your original)
@@ -964,25 +1274,27 @@ class Driver:
             sample_mode=sample_mode,
             samps_per_chan=N,
         )
+        source = self._sample_clock_source(info)
+        if source:
+            kwargs["source"] = source
+        task.timing.cfg_samp_clk_timing(**kwargs)
 
-        if not self.not_OPX_clock:
+        if not self.not_OPX_clock and self.dev == self.clock_master_dev:
+            # Export sample clock onto chassis backplane
+            task.export_signals.samp_clk_output_term = f"/{self.dev}/{self.clock_export_line}"
 
-            if self.dev == self.clock_master_dev:
-                clk = info.get("clock_source", None)   # e.g. "/PXI1Slot2/PFI0"
-                # No source means the master runs off its own on-board clock;
-                # it still exports it, so the slaves stay locked to it.
-                if clk:
-                    kwargs["source"] = clk
-                task.timing.cfg_samp_clk_timing(**kwargs)
-                # Export sample clock onto chassis backplane
-                task.export_signals.samp_clk_output_term = f"/{self.dev}/{self.clock_export_line}"
-            else:
-                # Consume backplane clock
-                kwargs["source"] = f"/{self.dev}/{self.clock_export_line}"
-                task.timing.cfg_samp_clk_timing(**kwargs)
-
-        else:
-            task.timing.cfg_samp_clk_timing(**kwargs)
+    def _sample_clock_source(self, info) -> Optional[str]:
+        """Terminal a buffered task of this card takes its sample clock from;
+        None means its own on-board clock."""
+        if self.not_OPX_clock:
+            return None
+        if self.dev == self.clock_master_dev:
+            # e.g. "/PXI1Slot2/PFI0". No source means the master runs off its
+            # own on-board clock; it still exports it, so the slaves stay
+            # locked to it.
+            return info.get("clock_source", None) or None
+        # Consume backplane clock
+        return f"/{self.dev}/{self.clock_export_line}"
 
     def _cfg_start_trigger(task, info):
         trig = info.get("start_trigger", None)
@@ -1015,7 +1327,7 @@ class Driver:
             sample_rate=sample_rate
         )
 
-        self.clock_handle = self.arm(regeneration=True)
+        self.clock_handle = self.arm(regeneration=True, record=False)
 
     def finalize_clock(self):
         self.finalize(handle=self.clock_handle, force_finish=True)
@@ -1040,6 +1352,175 @@ def _close_tasks(tasks) -> None:
             t.close()
         except Exception:
             pass
+
+
+def _named_output_rows(info: Dict[str, Any], key: str) -> Dict[str, np.ndarray]:
+    """The compiled AO/DO write buffer as {viewer channel name: samples}.
+
+    Built from the very buffer handed to task.write, so the viewer shows what
+    the card was told to play. DO lines are named dioN, AO values stay volts.
+    """
+    channels = info["channels"]
+    dtype = float if key == "ao" else np.uint8
+    rows = np.asarray(info["write_buffer"], dtype=dtype).reshape(len(channels), -1)
+    if key == "do":
+        channels = [Driver._unmap_do_channel(ch) for ch in channels]
+    return dict(zip(channels, rows))
+
+
+def _change_points(row: np.ndarray) -> Dict[str, np.ndarray]:
+    """Every sample where the value changes, starting with 0, and the value
+    from there on. Exact: the row is rebuilt by repeating each value."""
+    index = np.concatenate(([0], np.flatnonzero(row[1:] != row[:-1]) + 1)).astype(np.int64)
+    return {"index": index, "value": row[index]}
+
+
+class _AiMonitor:
+    """One continuous AI task on the card's on-board clock, reduced by a
+    reader thread to block means kept in a ring buffer.
+
+    Means are indexed by an absolute sample number k at t0_pc + k / rate_hz.
+    That holds across a pause: the restart skips k ahead by the time it was
+    stopped, and the gap reads as NaN rather than closing up the time axis.
+    """
+
+    OVERSAMPLE = 10        # samples per mean
+    HISTORY_S = 600.0      # means kept
+    READ_PERIOD_S = 0.05   # data per read; also how fast stop() returns
+    READ_TIMEOUT_S = 2.0
+    MAX_RANGE = 10.0
+
+    def __init__(self, paths, channels, rate_hz, *, lock, log):
+        self.paths = list(paths)
+        self.channels = list(channels)
+        self.rate_hz = float(rate_hz)
+        self.log = log
+        self.pause_logged = False
+        self.error: Optional[str] = None
+        self.t0_pc: Optional[float] = None
+        # Shares the driver's lock; the condition lets read_latest() wait for
+        # the first means after a (re)start.
+        self._cond = threading.Condition(lock)
+        self._buf = np.full((len(self.channels), max(1, int(round(self.HISTORY_S * self.rate_hz)))), np.nan)
+        self._n = 0
+        self._blocks_per_read = max(1, int(round(self.rate_hz * self.READ_PERIOD_S)))
+        self._task = None
+        self._thread: Optional[threading.Thread] = None
+        self._stop_event = threading.Event()
+
+    @property
+    def running(self) -> bool:
+        return self._thread is not None and self._thread.is_alive()
+
+    def start(self) -> None:
+        self.stop()
+        task = nidaqmx.Task()
+        try:
+            for path in self.paths:
+                task.ai_channels.add_ai_voltage_chan(
+                    path, min_val=-self.MAX_RANGE, max_val=self.MAX_RANGE)
+            fs = self.OVERSAMPLE * self.rate_hz
+            # No source: the on-board clock, so the monitor runs whether or
+            # not the OPX clock does.
+            task.timing.cfg_samp_clk_timing(
+                rate=fs,
+                sample_mode=AcquisitionType.CONTINUOUS,
+                samps_per_chan=max(int(2 * fs), 4 * self._blocks_per_read * self.OVERSAMPLE),
+            )
+            task.start()
+        except Exception as exc:
+            _close_tasks([task])
+            self.error = repr(exc)
+            raise
+        started = time.time()
+        with self._cond:
+            if self.t0_pc is None:
+                self.t0_pc = started
+            else:
+                self._skip_to(int(round((started - self.t0_pc) * self.rate_hz)))
+            self.error = None
+        self._task = task
+        self._stop_event = threading.Event()
+        self._thread = threading.Thread(target=self._read_loop, args=(task, self._stop_event),
+                                        name=f"ai-monitor {self.paths}", daemon=True)
+        self._thread.start()
+
+    def stop(self) -> None:
+        if self._thread is not None:
+            self._stop_event.set()
+            self._thread.join(timeout=self.READ_TIMEOUT_S + 1.0)
+            self._thread = None
+        if self._task is not None:
+            _close_tasks([self._task])
+            self._task = None
+
+    def _read_loop(self, task, stop: threading.Event) -> None:
+        per_read = self._blocks_per_read * self.OVERSAMPLE
+        while not stop.is_set():
+            try:
+                raw = task.read(number_of_samples_per_channel=per_read, timeout=self.READ_TIMEOUT_S)
+            except Exception as exc:
+                if not stop.is_set():
+                    self.log.error(f"[NI] AI monitor on {self.paths} stopped: {exc!r}")
+                    with self._cond:
+                        self.error = repr(exc)
+                return
+            means = np.asarray(raw, dtype=float).reshape(
+                len(self.channels), self._blocks_per_read, self.OVERSAMPLE).mean(axis=2)
+            with self._cond:
+                self._append(means)
+                self._cond.notify_all()
+
+    # The helpers below expect the lock to be held.
+
+    def _append(self, block: np.ndarray) -> None:
+        cap = self._buf.shape[1]
+        m = block.shape[1]
+        if m > cap:
+            self._n += m - cap
+            block = block[:, -cap:]
+            m = cap
+        self._buf[:, np.arange(self._n, self._n + m) % cap] = block
+        self._n += m
+
+    def _skip_to(self, k: int) -> None:
+        gap = k - self._n
+        if gap <= 0:
+            # The PC and card clocks drift apart slightly; never go back.
+            return
+        self._append(np.full((len(self.channels), gap), np.nan))
+
+    @property
+    def read_period_s(self) -> float:
+        """Time one read of the reader thread covers."""
+        return self._blocks_per_read / self.rate_hz
+
+    def wait_for_data(self, timeout: float) -> bool:
+        """Wait until the newest mean is a measured one; False on timeout."""
+        with self._cond:
+            return self._cond.wait_for(self._latest_valid, timeout=timeout)
+
+    def _latest_valid(self) -> bool:
+        return self._n > 0 and not np.isnan(self._buf[0, (self._n - 1) % self._buf.shape[1]])
+
+    def get_data(self, since_index: int = 0) -> Dict[str, Any]:
+        with self._cond:
+            cap = self._buf.shape[1]
+            start = min(max(int(since_index), self._n - cap, 0), self._n)
+            data = self._buf[:, np.arange(start, self._n) % cap]
+            return {"channels": list(self.channels), "rate_hz": self.rate_hz,
+                    "t0_pc": self.t0_pc, "start_index": start, "data": data}
+
+    def read_latest(self, window_s: float) -> Dict[str, float]:
+        k = max(1, int(round(window_s * self.rate_hz)))
+        with self._cond:
+            # Right after a restart from a pause nothing has been read yet;
+            # wait for the first means rather than fail the caller.
+            if not self._cond.wait_for(self._latest_valid, timeout=1.0):
+                raise RuntimeError(f"AI monitor on {self.paths} has no data: {self.error or 'not running'}")
+            cap = self._buf.shape[1]
+            block = self._buf[:, np.arange(max(self._n - k, 0), self._n) % cap]
+        return dict(zip(self.channels, np.nanmean(block, axis=1).tolist()))
 
 
 def _to_1d_array(x: Union[float, int, Sequence[float]]) -> np.ndarray:
