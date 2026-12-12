@@ -2,31 +2,16 @@
 
 from pathlib import Path
 import pickle
-import importlib.util
+import importlib
 import sys
-import types
 import unittest
 from unittest.mock import Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[4]))
 
-if importlib.util.find_spec("qualang_tools") is None:
-    # Only the unit constants and a waveform helper are used; stand-ins keep these tests runnable without the package
-    class _Units:
-        def __init__(self, coerce_to_integer=False):
-            pass
-
-        def __getattr__(self, name):
-            return 1
-
-    for name, attrs in (("qualang_tools", {}), ("qualang_tools.config", {}),
-                        ("qualang_tools.config.waveform_tools", {"drag_gaussian_pulse_waveforms": Mock()}),
-                        ("qualang_tools.units", {"unit": _Units})):
-        sys.modules[name] = types.ModuleType(name)
-        vars(sys.modules[name]).update(attrs)
-
-# Imported here, after the stand-ins, because OPX.py imports the config module at once
-OPX = importlib.import_module("pylabnet.hardware.quantum_machines.OPX")
+# Stand-ins for qualang_tools where it is not installed (simulation.py), then OPX.py, which
+# imports it at once; imported here, after the path is set
+OPX = importlib.import_module("pylabnet.scripts.data_center.simulation").opx_module()
 Service = importlib.import_module("pylabnet.network.client_server.OPX").Service
 
 

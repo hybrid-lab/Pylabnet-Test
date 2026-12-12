@@ -7,44 +7,37 @@ SequenceRecorder / SequenceViewer on top.
 Run from the repository root:
     QT_QPA_PLATFORM=offscreen python -m unittest pylabnet.scripts.data_center.tests.test_sequence_viewer_integration
 
-Times are real: the drivers stamp with time.time(), so the fake card's generated samples,
-the sequence counter and the AI monitor all advance with the wall clock.
+Times are real: the drivers stamp with time.time(), and the cards run on the preview's
+simulated hardware (simulation.SimTask), so the generated samples, the sequence counter and
+the AI monitor all advance with the wall clock, on the clock the OPX job starts.
 
 Tests named for review findings pin their fixes; each says what it guards.
 """
 
-import importlib
 import json
 import os
 import sys
 import tempfile
-import threading
 import time
 import unittest
 from types import SimpleNamespace
 from unittest import mock
 
 import numpy as np
-import rpyc
-from rpyc.core.stream import Stream
-from rpyc.lib import Timeout
 from PyQt5 import QtWidgets
 
 # The fake DAQmx and its patches: reused from the NI driver's tests
 from pylabnet.hardware.ni_daqs.tests import test_sequence_recording as ni_fakes
-from pylabnet.hardware.ni_daqs import nidaqmx_card as card
 from pylabnet.network.client_server import nidaqmx_card as ni_rpc
+from pylabnet.scripts.data_center import simulation
 from pylabnet.scripts.data_center.sequence_viewer import ChannelInfo, SequenceRecorder, SequenceViewer
 from pylabnet.scripts.data_center.tests.fake_sequence_clients import FAKE_CHANNELS
 
-# The OPX modules import qualang_tools at once: imported after the OPX tests' stand-ins for it
-opx_tests = importlib.import_module('pylabnet.hardware.quantum_machines.tests.test_opx_sequence_record')
-opx_rpc = importlib.import_module('pylabnet.network.client_server.OPX')
-OPX = opx_tests.OPX
-app = QtWidgets.QApplication.instance() or QtWidgets.QApplication(sys.argv[:1])
+# The OPX client module imports qualang_tools at once: imported after its stand-ins
+simulation.stand_in_qualang_tools()
+from pylabnet.network.client_server import OPX as opx_rpc    # noqa: E402
 
-# As GenericServer / ClientBase configure rpyc
-RPYC_CONFIG = {'allow_public_attrs': True, 'sync_request_timeout': 300}
+app = QtWidgets.QApplication.instance() or QtWidgets.QApplication(sys.argv[:1])
 
 # FAKE_CHANNELS with the scales of the lab (atoms_circuits_lib/channels.py): the AI monitor
 # at 2 A/V, the setpoint at 1 A/V, so a monitor scaled with its setpoint's entry shows
@@ -55,127 +48,19 @@ REAL_FORMAT_CHANNELS = SimpleNamespace(**dict(
 ))
 
 
-# -----------------------------
-# rpyc over memory
-# -----------------------------
-
-class _Pipe:
-    def __init__(self):
-        self.buf, self.closed, self.cond = bytearray(), False, threading.Condition()
-
-
-class _MemoryStream(Stream):
-    """ One end of a bidirectional in-memory byte stream, for rpyc's Channel """
-
-    MAX_IO_CHUNK = 64000
-
-    def __init__(self, inbox, outbox):
-        self._in, self._out = inbox, outbox
-
-    @property
-    def closed(self):
-        return self._in.closed
-
-    def close(self):
-        for pipe in (self._in, self._out):
-            with pipe.cond:
-                pipe.closed = True
-                pipe.cond.notify_all()
-
-    def fileno(self):
-        raise EOFError('in-memory stream has no file descriptor')
-
-    def poll(self, timeout):
-        # True once there is data, or the stream is closed (so the next read raises EOFError)
-        with self._in.cond:
-            return self._in.cond.wait_for(lambda: self._in.buf or self._in.closed, Timeout(timeout).timeleft())
-
-    def read(self, count):
-        with self._in.cond:
-            self._in.cond.wait_for(lambda: len(self._in.buf) >= count or self._in.closed)
-            if len(self._in.buf) < count:
-                raise EOFError('stream closed')
-            data = bytes(self._in.buf[:count])
-            del self._in.buf[:count]
-            return data
-
-    def write(self, data):
-        with self._out.cond:
-            if self._out.closed:
-                raise EOFError('stream closed')
-            self._out.buf += data
-            self._out.cond.notify_all()
-
-
-def _memory_connection(service):
-    """ A client rpyc connection to `service`, served on a thread of its own as
-    GenericServer's ThreadedServer would, over memory instead of a socket """
-    a, b = _Pipe(), _Pipe()
-    server = rpyc.utils.factory.connect_stream(_MemoryStream(b, a), service=service, config=RPYC_CONFIG)
-    threading.Thread(target=server.serve_all, daemon=True, name='in-memory rpyc server').start()
-    return rpyc.utils.factory.connect_stream(_MemoryStream(a, b), config=RPYC_CONFIG)
-
-
-class _InMemoryConnect:
-    """ Mixed into the real Client classes: connect() reaches the in-memory server
-    registered under (host, port) instead of opening an SSL socket. Everything else,
-    including type(client)(host=..., port=...), is the real Client. """
-
-    SERVERS = {}
-
-    def connect(self, host='place_holder', port=-1, key='pylabnet.pem'):
-        if host != 'place_holder':
-            self._host = host
-        if port != -1:
-            self._port = port
-        if self._connection is not None:
-            self._connection.close()
-        self._connection = _memory_connection(self.SERVERS[(self._host, self._port)])
-        self._service = self._connection.root
-        return 0
-
-
-class NIClient(_InMemoryConnect, ni_rpc.Client):
+class NIClient(simulation.InMemoryConnect, ni_rpc.Client):
     pass
 
 
-class OPXClient(_InMemoryConnect, opx_rpc.Client):
+class OPXClient(simulation.InMemoryConnect, opx_rpc.Client):
     pass
 
 
-# -----------------------------
-# Fake card behavior in real time
-# -----------------------------
+class _Task(simulation.SimTask, ni_fakes.FakeTask):
+    """ The preview's task in real time on the shared clock, with the NI tests' checks, and
+    their AI values (ai0 means 0.45 V, ai1 1.45 V, immediate reads 1.5 V) """
 
-class _RealTimeTask(ni_fakes.FakeTask):
-    """ The NI tests' FakeTask, but a continuous AI read blocks until its samples would
-    exist, as DAQmx does, so the monitor's sample k really is at t0_pc + k / rate """
-
-    def read(self, number_of_samples_per_channel=1, timeout=10.0):
-        kw = self.timing_kw or {}
-        if self.ai_channels and kw.get('sample_mode') == card.AcquisitionType.CONTINUOUS:
-            if not hasattr(self, '_due'):
-                self._due = time.time()
-            self._due += number_of_samples_per_channel / kw['rate']
-            time.sleep(max(0.0, self._due - time.time()))
-        return super().read(number_of_samples_per_channel, timeout)
-
-
-class _Generated:
-    """ out_stream of an output task clocked at `rate` from `t_start`: samples generated so far """
-
-    def __init__(self, t_start, rate, n_samples):
-        self.t_start, self.rate, self.n = t_start, rate, n_samples
-        self.regen_mode = None
-
-    @property
-    def total_samp_per_chan_generated(self):
-        return min(self.n, int((time.time() - self.t_start) * self.rate))
-
-
-def _counting(task, t0, rate):
-    """ The counter task counts clock edges from t0: (count - 1) / rate = sequence time """
-    task.read = lambda *a, **kw: int((time.time() - t0) * rate) + 1
+    _ai_samples = simulation.FakeTask._ai_samples
 
 
 # -----------------------------
@@ -189,28 +74,27 @@ PATTERN_HZ = 1000.0
 
 class _Rig(ni_fakes._Base):
     """ Three NI cards and the OPX, as in data_taker_mot_loading.json, each behind its real
-    Service; the experiment's clients; and a recorder over the same clients. """
+    Service, on one simulated clock (simulation.SimHardware); the experiment's clients; and
+    a recorder over the same clients. """
 
     channels_module = FAKE_CHANNELS
 
     def setUp(self):
         super().setUp()
-        patch = mock.patch.object(ni_fakes.nidaqmx, 'Task', _RealTimeTask)
+        self.hardware = simulation.SimHardware(ChannelInfo(self.channels_module))
+        patch = mock.patch.object(ni_fakes.nidaqmx, 'Task', lambda: _Task(self.hardware))
         patch.start()
         self.addCleanup(patch.stop)
 
         self.ni = {AI: self.driver('PXI1Slot2'), DO: self.driver('PXI1Slot4'), AO: self.driver('PXI1Slot6')}
-        with mock.patch.object(OPX, 'QuantumMachinesManager'), mock.patch.object(OPX.Driver, '_check_opx1000'):
-            self.opx = OPX.Driver('opx')
-        self.opx.log = mock.MagicMock()
-        self.opx.qmm.open_qm.return_value.execute.return_value = mock.Mock(id='job1', status='running')
+        self.opx = simulation.simulated_opx(self.hardware.clock)
 
         self.services = {}
         for port, (name, driver) in enumerate(list(self.ni.items()) + [(OPX_NAME, self.opx)]):
             service = (opx_rpc.Service if name == OPX_NAME else ni_rpc.Service)()
             service.assign_module(driver)
             self.services[name] = service
-            _InMemoryConnect.SERVERS[('localhost', 1000 + port)] = service
+            simulation.InMemoryConnect.SERVERS[('localhost', 1000 + port)] = service
         self.clients = {name: (OPXClient if name == OPX_NAME else NIClient)(host='localhost', port=1000 + port)
                         for port, name in enumerate(self.services)}
 
@@ -219,6 +103,7 @@ class _Rig(ni_fakes._Base):
 
     def tearDown(self):
         self.recorder.stop()
+        self.hardware.clock.stop()
         for client in self.clients.values():
             client._connection.close()
         super().tearDown()
@@ -227,9 +112,6 @@ class _Rig(ni_fakes._Base):
         if not self.recorder.isRunning():
             self.recorder.start()
         time.sleep(seconds)
-
-    def handle(self, name, armed):
-        return self.services[name]._handles()[armed['handle_id']]
 
     # -- what the experiment does, through its own clients
 
@@ -247,16 +129,16 @@ class _Rig(ni_fakes._Base):
         do.build_stack()
         do.set_do_voltage('dio1', ttl, sample_rate=PATTERN_HZ)
         do_armed = do.arm(regeneration=False)
-        # The OPX clock "starts" now: both cards generate from here
-        t_start = time.time()
-        for name, armed, key in ((AO, ao_armed, 'ao'), (DO, do_armed, 'do')):
-            self.handle(name, armed).tasks[key].out_stream = _Generated(t_start, PATTERN_HZ, n)
+        # The OPX clock starts now: both cards (clocked from PXI_Trig7) generate from here
+        t_start = self.hardware.clock.start(PATTERN_HZ).t0
         return {'n': n, 'vco': vco, 'ttl': ttl, 't_start': t_start, 'ao': ao_armed, 'do': do_armed}
 
     def start_step_clock(self):
-        """ As SequenceClock.start(): the OPX clock program (through the OPX client) and the
-        continuous sequence counter on the 6363; returns t0, the PC time of the first edge """
+        """ As SequenceClock.start(): the continuous sequence counter on the 6363, then the OPX
+        clock program (through the OPX client); returns t0, the PC time of the first edge """
         opx, ai = self.clients[OPX_NAME], self.clients[AI]
+        ai.create_timed_counter('PXI1Slot2/ctr1', '/PXI1Slot2/PFI0', name='sequence_clock')
+        ai.start_counting('sequence_clock')
         opx.build_stack()
         clk = opx.create_new_do_elem(do_channel=1, length=500, delay=0, buffer=0)
         with opx.for_('i', 0, 2 ** 31 - 1, 1):
@@ -264,11 +146,7 @@ class _Rig(ni_fakes._Base):
                                     simulate=False)
             opx.delay(int(1e9 / CLOCK_HZ) - 500, [clk])
         opx.execute(wait=False)
-        ai.create_timed_counter('PXI1Slot2/ctr1', '/PXI1Slot2/PFI0', name='sequence_clock')
-        ai.start_counting('sequence_clock')
-        t0 = time.time()
-        _counting(self.ni[AI].counters['sequence_clock'].task, t0, CLOCK_HZ)
-        return t0
+        return self.hardware.clock.runs[-1].t0
 
     def step_shot(self, t0, writes):
         """ Static writes at the given sequence times; returns [(seq time, device, line, value)] """

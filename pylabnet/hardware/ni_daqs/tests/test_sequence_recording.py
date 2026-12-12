@@ -16,31 +16,16 @@ import nidaqmx
 
 from pylabnet.hardware.ni_daqs import nidaqmx_card as card
 from pylabnet.network.client_server import nidaqmx_card as rpc
+from pylabnet.scripts.data_center import simulation
 
 
 # -----------------------------
 # Fake DAQmx
 # -----------------------------
 
-class _Chans(list):
-    def __init__(self, task):
-        super().__init__()
-        self.task = task
-
-    def _add(self, path, **kw):
-        ch = SimpleNamespace(path=path, kw=kw, ai_rng_high=None, ai_rng_low=None,
-                             ci_count_edges_term=None)
-        self.append(ch)
-        self.task.paths.append(path)
-        return ch
-
-    add_ao_voltage_chan = add_do_chan = add_ai_voltage_chan = add_di_chan = \
-        add_ci_count_edges_chan = _add
-
-
-class FakeTask:
-    """Enough of nidaqmx.Task for the driver. Every instance is kept in
-    FakeTask.created so tests can look at what the driver did."""
+class FakeTask(simulation.FakeTask):
+    """The fake DAQmx task of the preview's simulation, plus what these tests check.
+    Every instance is kept in FakeTask.created so tests can look at what the driver did."""
 
     created = []
     ai_open = 0          # open AI tasks, to catch two on one card at once
@@ -48,27 +33,9 @@ class FakeTask:
     fail_start = None    # a path: start() of a task on it fails
 
     def __init__(self):
-        self.paths = []
-        self.ao_channels = _Chans(self)
-        self.do_channels = _Chans(self)
-        self.ai_channels = _Chans(self)
-        self.di_channels = _Chans(self)
-        self.ci_channels = _Chans(self)
-        self.timing_kw = None
-        self.timing = SimpleNamespace(cfg_samp_clk_timing=self._timing)
-        self.export_signals = SimpleNamespace(samp_clk_output_term=None)
-        self.triggers = SimpleNamespace(start_trigger=SimpleNamespace(
-            cfg_dig_edge_start_trig=lambda **kw: None))
-        self.out_stream = SimpleNamespace(regen_mode=None, total_samp_per_chan_generated=0)
-        self.written = []
-        self.started = False
-        self.closed = False
-        self.count = 0
+        super().__init__()
         self._ai_counted = False
         FakeTask.created.append(self)
-
-    def _timing(self, **kw):
-        self.timing_kw = kw
 
     def _ai_claim(self):
         if self.ai_channels and not self._ai_counted:
@@ -77,49 +44,22 @@ class FakeTask:
             if FakeTask.ai_open > 1:
                 FakeTask.ai_overlap = True
 
-    def write(self, data, auto_start=False):
-        self.written.append(data)
-
     def start(self):
         if FakeTask.fail_start in self.paths:
             raise RuntimeError("fake start failure")
         self._ai_claim()
-        self.started = True
-
-    def stop(self):
-        self.started = False
+        super().start()
 
     def close(self):
         if self._ai_counted:
             FakeTask.ai_open -= 1
             self._ai_counted = False
-        self.closed = True
-
-    def wait_until_done(self, timeout=10.0):
-        pass
+        super().close()
 
     def read(self, number_of_samples_per_channel=1, timeout=10.0):
-        if self.closed:
-            raise RuntimeError("task closed")
-        if self.ci_channels:
-            return self.count
-        self._ai_claim()
-        n_ch = len(self.ai_channels)
-        if self.timing_kw and self.timing_kw.get("sample_mode") == card.AcquisitionType.CONTINUOUS:
-            time.sleep(0.002)
-            # Channel c reads c + (j % 10) / 10, so every 10-sample mean is c + 0.45.
-            j = np.arange(number_of_samples_per_channel)
-            data = np.array([c + (j % 10) / 10.0 for c in range(n_ch)])
-            return data.tolist() if n_ch > 1 else data[0].tolist()
-        if number_of_samples_per_channel == 1 and n_ch == 1:
-            return 1.5
-        return [1.5] * number_of_samples_per_channel
-
-    def __enter__(self):
-        return self
-
-    def __exit__(self, *exc):
-        self.close()
+        if not self.closed and not self.ci_channels:
+            self._ai_claim()
+        return super().read(number_of_samples_per_channel, timeout)
 
 
 class _Base(unittest.TestCase):
