@@ -10,7 +10,7 @@ from pathlib import Path
 import sys
 from types import SimpleNamespace
 import unittest
-from unittest.mock import Mock, patch
+from unittest.mock import ANY, Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[4]))
 if importlib.util.find_spec("rpyc") is None:
@@ -168,16 +168,23 @@ class ServerLaunchTests(unittest.TestCase):
         ) as generic_server, patch.object(server_module, "get_ip", return_value="127.0.0.1"):
             server = server_module.launch(config="OPX1000", port=15202, logger=logger)
         load.assert_called_once_with("OPX1000", "OPX1000", logger)
+        # One throwaway driver is built at launch to catch config errors early.
         driver_class.assert_called_once_with(
-            device_name="OPX1000", logger=logger, dummy=False
+            device_name="OPX1000", logger=logger, dummy=False,
+            module_lock=ANY, owner="launch check",
         )
+        driver_class.return_value.close.assert_called_once_with()
         self.assertIs(server, generic_server.return_value)
         options = generic_server.call_args.kwargs
         self.assertEqual(options["host"], "127.0.0.1")
         self.assertEqual(options["port"], 15202)
-        self.assertIs(options["service"]._module, driver_class.return_value)
+        # rpyc gets a factory, so every connection builds its own Service/driver.
+        self.assertNotIsInstance(options["service"], Service)
+        first, second = options["service"](), options["service"]()
+        self.assertIsInstance(first, Service)
+        self.assertIsNot(first, second)
+        self.assertIs(first._sessions, second._sessions)
         server.start.assert_called_once_with()
-        driver_class.return_value.close.assert_not_called()
 
     def test_start_failure_releases_driver(self):
         with patch.object(

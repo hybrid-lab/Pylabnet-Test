@@ -1,8 +1,7 @@
 # OPX1000 AO skeleton
 
 Supports direct-driver use and Pylabnet client/server integration for DataTaker.
-MW-FEM slots 1/2 have no default port settings; see "MW-FEM output and readout"
-below. LF-FEM slots 3/4 expose AO ports
+MW-FEM slots 1/2 are declared without ports. LF-FEM slots 3/4 expose AO ports
 1-8 at 1 GS/s, zero offset, amplified mode and pulse upsampling for DC pulses.
 
 Values are volts into 50 ohms: amplified permits [-2.5, 2.5) V, direct permits
@@ -42,16 +41,10 @@ Other clients' QMs are not closed; trim the default 16 ports when sharing.
 
 QOP runs on the controller; qm-qua is the PC package. Check compatibility first.
 Current qm-qua 1.4.1 needs Python 3.10-3.14. The repo venv has 1.2.2/Python 3.8;
-its dependencies are unchanged. LF acquisition and a dedicated finite pulse-train
-operation are available. MW output and I/Q readout are available but untested on
-hardware. General loops and digital output are not implemented. Validate QOP
+its dependencies are unchanged. LF acquisition, a dedicated finite pulse-train
+operation, MW output and MW readout with counted loops are available (see "MW
+readout, loops and sweeps"). Digital output is not implemented. Validate QOP
 simulation before hardware execution.
-
-Each job claims only the FEMs its elements use (the QM is opened with a trimmed
-config), so a job on one module leaves the others free for other users' jobs. A
-job may still use several modules; it then claims all of them. Separate jobs on
-separate modules need separate drivers/servers (see
-scripts/test_scripts/opx1000_two_module_jobs.py).
 
 Run offline checks from the pylabnet package directory:
 `python -B -m unittest discover -s hardware/quantum_machines/tests -v`
@@ -102,8 +95,8 @@ def experiment(**kwargs):
 
 This illustrates client access; a complete DataTaker script also needs
 INIT_DICT and define_dataset(), and may plot the returned simulated waveform.
-Existing spectroscopy scripts still require general loops/demodulated readout,
-which are not implemented by these verification methods.
+For MW spectroscopy (loops, swept frequencies and amplitudes, demodulated
+readout), see "MW readout, loops and sweeps".
 
 Client methods: build_stack(), create_new_ao_elem(), set_ao_voltage(), delay(),
 align(), execute(), get_config(), get_status(), get_simulated_samples(), close().
@@ -169,7 +162,37 @@ Simulation is truncated to the selected preview duration (max 1e6 ns).
 For hardware runs, the plot is an ideal commanded preview, not an acquired
 output measurement. Use an oscilloscope to check the physical waveform.
 
+## Continuous pulse capture (dark counts)
+
+scripts/test_scripts/opx1000_lf_pulse_capture.py watches an LF input for the
+whole run in back-to-back 16 us blocks. In each block the OPX counts threshold
+crossings (time tagging) and sums the signal into bin_ns bins. Only a block
+with a pulse, plus the block after it, leaves the OPX, so memory grows with
+the number of pulses, not with run time (~32 kB per block at 4 ns bins).
+Every block's start time is also sent out: dead time between blocks is
+measured and shown as breaks in the timeline, never as 0.
+
+Plots update while it runs: a timeline of the whole run (spikes when zoomed
+out, recorded waveforms below ~200 us), the latest pulse, all pulses overlaid
+with their mean, and the pulse rate. Saved: recorded blocks, block times and
+counts, every arrival time, aligned pulse waveforms, and the gaps.
+zero_filled() in the script rebuilds the 0-filled signal for any time range.
+Runs are limited to 600 s for now, because the block start times (~62,500 per
+second) stay on the QM server until the job ends.
+
+Choose threshold and polarity from a light-on opx1000_lf_time_trace.py run.
+Waveform values are the OPX's integrated signal per bin, not volts.
+
+Not yet checked on hardware: that QOP accepts time tagging and sliced
+integration in one measure, the dead time per block and after a sent block,
+that bin_ns = 4 x samples_per_chunk, and the tag and timestamp units (the
+reader tells ns from 4 ns cycles by the block spacing and records which).
+
 Additional client methods:
+- capture_ai_pulses(ai_channel, num_blocks, threshold_adc=..., polarity=...,
+  bin_ns=..., fem_slot=...): queue the block loop above.
+- get_capture_update(label="capture"): pulses, gaps and progress since the
+  last call; works while the job runs.
 - get_ai_voltage(ai_channel, length=..., fem_slot=..., label=...): queue raw ADC.
 - count_ai_pulses(ai_channel, num_windows, window_ns=..., threshold_adc=...,
   polarity="Above"/"Below", max_tags=..., fem_slot=...): queue threshold counts.
@@ -185,47 +208,70 @@ References:
 - [Operation timestamps](https://docs.quantum-machines.co/latest/docs/Guides/features/#timestamp-stream)
 - [LF input specifications](https://docs.quantum-machines.co/latest/docs/Hardware/OPX1000_hardware/#lf-fem)
 
-## MW-FEM output and readout
+## MW readout, loops and sweeps
 
-UNTESTED ON HARDWARE. MW ports have NO default frequency, power or amplitude, by
-design. After build_stack(), configure every MW port the sequence uses; settings
-are cleared by the next build_stack(). Each port can be configured once per sequence.
+Written for the X-band spectroscopy in atoms-circuits-scripts
+(atoms_circuits_lib/xband/opx_plan.py turns its plans into these calls), but
+general. Every MW port is checked against the allowlist mw_output_limits in
+OPX1000Config.py: every MW port not listed there is refused. It lists the
+X-band ports (slot 1 outputs 1 and 4); give each port a frequency window and
+max_power_dbm per (MW slot, output port). The
+window must hold upconverter - |IF| to upconverter + |IF| of every tone (both
+sidebands), for every swept IF. The simulator is checked the same way. A
+full_scale_power_dbm above a port's max_power_dbm is refused whatever the
+amplitude.
+
+- create_new_mw_readout_elem(mw_channel, ai_channel, fem_slot=..., band=...,
+  upconverter_frequency_hz=..., downconverter_frequency_hz=None (= the
+  upconverter), if_frequency_hz=0, full_scale_power_dbm=-11, fs_amplitude=0.1,
+  length=..., time_of_flight=28, gain_db=0, upconverter=1): an element with a
+  constant "readout" measurement pulse on MW output mw_channel, read on MW input
+  ai_channel (1 or 2) of the same FEM. time_of_flight is ns, >= 28 and a
+  multiple of 4; gain_db is 0..32. The input gets the output's band; input 1
+  also shares its band with output 1, and input 2 with output 8. Input settings
+  must agree within a stack. Like create_new_mw_elem, it returns the element name.
+- loop_start(count, label=None, average=False) ... loop_end(): a counted QUA
+  for loop. average=True makes it the averaging loop of the measurements inside
+  it: their results are averaged over it, not kept per iteration. It must be
+  the outermost or the innermost loop around them.
+- set_mw_frequency(element, if_frequency_hz, loop=None): set the IF now, or,
+  with a list and the label of an open loop, one IF per iteration of that loop
+  (a QUA array). Every value is checked against the band and the allowlist.
+- play_mw(element, amplitude_scale=1.0, loop=None): play the element's pulse
+  scaled by amp(); a list and a loop label scale per iteration. |scale| <= 1:
+  the pulse's own amplitude is the largest that is played.
+- measure_mw(element, label, amplitude_scale=1.0, loop=None, raw=False): play
+  the readout pulse and demodulate it (I and Q, QUA integer-weight units), or,
+  with raw=True, record the averaged ADC trace (raw only inside the averaging
+  loop). get_results()[label] holds "I" and "Q" as nested lists shaped by the
+  non-averaging loops around the measurement (outermost first), or "trace", a
+  list of complex samples (I + iQ at the IF, 1 GS/s).
+- execute(simulate=True, loopback=[(out slot, out port, in slot, in port)],
+  loopback_latency_ns=...): the simulator's inputs are silent unless a loopback
+  connects an output to them. Simulated MW results can be fetched with
+  get_results(); simulated LF acquisitions cannot.
+- halt(): stop this client's running hardware job now (its QM is kept).
+- get_program_text(): the last submitted program as QUA text, for records.
+
+A chunk longer than one pylabnet call (300 s): execute(wait=False), then poll
+get_status() until "Done" before get_results().
 
 ```python
 opx.build_stack()
-opx.configure_mw_output(1, fem_slot=1, band=2, upconverter_frequency=5e9,  # Hz
-                        full_scale_power_dbm=-11)                         # dBm
-opx.configure_mw_output(8, fem_slot=1, band=2, upconverter_frequency=5e9,
-                        full_scale_power_dbm=-11)
-opx.configure_mw_input(2, fem_slot=1, band=2, downconverter_frequency=5e9)
-drive = opx.set_mw_pulse("gauss", mw_port=1, fem_slot=1, amplitude=0.1,
-                         length=100, frequency=50)  # IF in MHz
-opx.align()
-opx.measure_mw_iq(8, 2, fem_slot=1, amplitude=0.05, length=1000, frequency=50,
-                  adc_trace=True, label="mw_iq")
-opx.execute(simulate=True, duration=4000)  # simulate first
-# After a hardware run: opx.get_results()["mw_iq"] -> I, Q (and adc_I, adc_Q)
+ro = opx.create_new_mw_readout_elem(1, 2, fem_slot=1, band=2,
+    upconverter_frequency_hz=7.0e9, if_frequency_hz=140e6, fs_amplitude=0.05,
+    length=4000, time_of_flight=280)
+opx.loop_start(1000, label="avg", average=True)
+opx.loop_start(101, label="f")
+opx.set_mw_frequency(ro, [int(130e6 + 2e5 * k) for k in range(101)], loop="f")
+opx.measure_mw(ro, "s21")
+opx.delay(8000, [ro])
+opx.loop_end()
+opx.loop_end()
+opx.execute(simulate=True, duration=500000, loopback=[(1, 1, 1, 2)])
+iq = opx.get_results()["s21"]  # {"I": [101 values], "Q": [...], ...}
 ```
 
-Units differ from LF:
-- amplitude is a FRACTION OF FULL SCALE (|I + jQ| < 1), not volts. Full scale is
-  set per port by full_scale_power_dbm (-11..16 dBm, 1 dB steps); 10 dBm full
-  scale is 1 V peak into 50 ohms. Start at -11 dBm and low amplitude, and check
-  on a spectrum analyzer before connecting anything sensitive.
-- upconverter_frequency/downconverter_frequency (the LOs) are Hz; frequency is
-  the IF in MHz, limited to +/-400 MHz, and LO + IF must stay inside the band.
-- Bands: 1 = 50 MHz-5.5 GHz, 2 = 4.5-7.5 GHz, 3 = 6.5-10.5 GHz.
-
-Hardware rules enforced: coupled ports (Out1/In1, Out2/Out3, Out4/Out5, Out6/Out7,
-Out8/In2) share a band or are bands 1 and 3; the two inputs' downconverter
-frequencies differ by >=10 MHz. QM recommends Out1 with In2 or Out8 with In1 for
-readout. Readout uses dual demodulation into I and Q (cos/sin weights over the
-whole pulse); set the input LO equal to the readout output LO so the returned
-tone lands at the IF. I/Q are demodulated units, not calibrated volts; the raw
-ADC trace is complex and returned as adc_I/adc_Q. time_of_flight (default 28 ns)
-must be measured for the real cabling. Only upconverter 1 per port is used.
-
-Methods (driver and client): configure_mw_output(), configure_mw_input(),
-create_new_mw_elem(), set_mw_pulse(), measure_mw_iq(). Limits live in
-OPX1000Config.py (mw_bands_hz, mw_full_scale_power_dbm_range, mw_max_if_hz).
-Restart the OPX1000 device server after updating, so it loads the new methods.
+Not yet checked on hardware: the demodulated amplitude units on the MW-FEM
+(the X-band toolkit assumes the OPX+ 4096 / length_ns convention) and the
+time-of-flight minimum on another QOP version.

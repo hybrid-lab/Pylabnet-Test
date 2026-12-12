@@ -1,34 +1,120 @@
 """Pylabnet RPC interface for the finite LF-FEM OPX1000 driver.
 
-The server owns the driver, pending sequence, and QM jobs. Use one experiment
-at a time per server: separate clients do not get independent sequence stacks.
+Several people can use one OPX1000 server at once. Each client connection gets
+its own driver session: its own sequence stack, QM, job and results. A job
+claims the whole modules (FEM slots) it uses; another session's job on any of
+those modules fails with ModuleBusyError until the first job finishes. Jobs
+on different modules run side by side. When a client disconnects, its job is
+stopped and its modules are freed.
+
 Complex results travel as pickled values, following other Pylabnet wrappers;
 QM job/program objects never leave the server.
 """
 
 import pickle
+import threading
 
 from pylabnet.hardware.quantum_machines import OPX1000Config as defaults
 from pylabnet.network.core.client_base import ClientBase
 from pylabnet.network.core.service_base import ServiceBase
 
 
+class Sessions:
+    """Makes one driver per client connection; all share one ModuleLock.
+
+    driver_factory(module_lock=..., owner=...) must return a new Driver.
+    """
+
+    def __init__(self, driver_factory):
+        from pylabnet.hardware.quantum_machines.OPX1000 import ModuleLock
+        self._factory = driver_factory
+        self.module_lock = ModuleLock()
+        self._drivers = set()
+        self._lock = threading.Lock()
+
+    def open(self, owner):
+        driver = self._factory(module_lock=self.module_lock, owner=owner)
+        with self._lock:
+            self._drivers.add(driver)
+        return driver
+
+    def close(self, driver):
+        """Stop the session's job and free its modules."""
+        with self._lock:
+            self._drivers.discard(driver)
+        driver.close()
+
+    def close_all(self):
+        with self._lock:
+            drivers, self._drivers = list(self._drivers), set()
+        for driver in drivers:
+            try:
+                driver.close()
+            except Exception:
+                pass
+
+
+def _peer_label(conn):
+    """'host:port' of the client, for 'held by' messages."""
+    try:
+        host, port = conn._config["endpoints"][1][:2]
+        return "{}:{}".format(host, port)
+    except Exception:
+        return "unknown client"
+
+
+# Arguments that may hold lists; the client pickles them (see _pack) so the server
+# never keeps an RPC proxy to a client-side object.
+_PICKLED_ARGUMENTS = ("wave_function", "wave_function_i", "wave_function_q",
+                      "if_frequency_hz", "amplitude_scale", "loopback")
+
+
 def _decode_waveform(kwargs):
-    """Materialize waveform samples locally instead of retaining an RPC proxy."""
-    for key in ("wave_function", "wave_function_q"):
-        if kwargs.get(key) is not None:
-            kwargs[key] = pickle.loads(kwargs[key])
+    """Materialize pickled arguments (waveform samples, value lists) locally."""
+    for name in _PICKLED_ARGUMENTS:
+        if isinstance(kwargs.get(name), bytes):
+            kwargs[name] = pickle.loads(kwargs[name])
     return kwargs
 
 
-def _encode_samples(samples):
-    return None if samples is None else pickle.dumps([float(value) for value in samples])
+def _pack(value):
+    """Pickle a list/tuple argument for the trip to the server; pass anything else."""
+    if isinstance(value, (list, tuple)):
+        return pickle.dumps([list(v) if isinstance(v, (list, tuple)) else v for v in value])
+    return value
 
 
 class Service(ServiceBase):
+    """With `sessions`, rpyc must be given this class (e.g. via classpartial)
+    so each connection gets its own Service and driver. Without it, the
+    driver comes from assign_module and is shared by whoever connects."""
+
+    def __init__(self, sessions=None, logger=None):
+        super().__init__()
+        self._sessions = sessions
+        self._simulated_job = None
+        if logger is not None:
+            self.assign_logger(logger=logger)
+
+    def on_connect(self, conn):
+        super().on_connect(conn)
+        if self._sessions is not None:
+            self._module = self._sessions.open(owner=_peer_label(conn))
+
+    def on_disconnect(self, conn):
+        try:
+            if self._sessions is not None and self._module is not None:
+                self._sessions.close(self._module)  # stops its job, frees its modules
+                self._module = None
+        finally:
+            super().on_disconnect(conn)
+
     def assign_module(self, module):
         super().assign_module(module)
         self._simulated_job = None
+
+    def exposed_get_module_usage(self):
+        return pickle.dumps(self._module.module_usage())
 
     def exposed_build_stack(self):
         return self._module.build_stack()
@@ -47,12 +133,44 @@ class Service(ServiceBase):
     def exposed_align(self, *elements):
         return self._module.align(*elements)
 
-    def exposed_execute(self, wait=True, timeout=None, simulate=False, duration=4000):
+    def exposed_execute(self, wait=True, timeout=None, simulate=False, duration=4000, **simulation):
+        # simulation: loopback (pickled) and loopback_latency_ns, passed on only when given.
+        simulation = {k: v for k, v in _decode_waveform(simulation).items() if v is not None}
         job = self._module.execute(
-            wait=wait, timeout=timeout, simulate=simulate, duration=duration
+            wait=wait, timeout=timeout, simulate=simulate, duration=duration, **simulation
         )
         self._simulated_job = job if simulate else None
         return pickle.dumps({"job_id": str(job.id), "simulated": bool(simulate)})
+
+    def exposed_create_new_mw_elem(self, **kwargs):
+        return self._module.create_new_mw_elem(**_decode_waveform(kwargs))
+
+    def exposed_set_mw_pulse(self, **kwargs):
+        return self._module.set_mw_pulse(**_decode_waveform(kwargs))
+
+    def exposed_create_new_mw_readout_elem(self, **kwargs):
+        return self._module.create_new_mw_readout_elem(**kwargs)
+
+    def exposed_loop_start(self, count, label=None, average=False):
+        return self._module.loop_start(count, label=label, average=average)
+
+    def exposed_loop_end(self):
+        return self._module.loop_end()
+
+    def exposed_set_mw_frequency(self, element, **kwargs):
+        return self._module.set_mw_frequency(element, **_decode_waveform(kwargs))
+
+    def exposed_play_mw(self, element, **kwargs):
+        return self._module.play_mw(element, **_decode_waveform(kwargs))
+
+    def exposed_measure_mw(self, element, label, **kwargs):
+        return self._module.measure_mw(element, label, **_decode_waveform(kwargs))
+
+    def exposed_halt(self):
+        return self._module.halt()
+
+    def exposed_get_program_text(self):
+        return self._module.get_program_text()
 
     def exposed_pulse_train(self, **kwargs):
         return self._module.pulse_train(**kwargs)
@@ -63,24 +181,16 @@ class Service(ServiceBase):
     def exposed_count_ai_pulses(self, **kwargs):
         return self._module.count_ai_pulses(**kwargs)
 
-    def exposed_configure_mw_output(self, **kwargs):
-        return self._module.configure_mw_output(**kwargs)
+    def exposed_capture_ai_pulses(self, **kwargs):
+        return self._module.capture_ai_pulses(**kwargs)
 
-    def exposed_configure_mw_input(self, **kwargs):
-        return self._module.configure_mw_input(**kwargs)
-
-    def exposed_create_new_mw_elem(self, **kwargs):
-        return self._module.create_new_mw_elem(**_decode_waveform(kwargs))
-
-    def exposed_set_mw_pulse(self, **kwargs):
-        return self._module.set_mw_pulse(**_decode_waveform(kwargs))
-
-    def exposed_measure_mw_iq(self, **kwargs):
-        return self._module.measure_mw_iq(**kwargs)
+    def exposed_get_capture_update(self, label="capture"):
+        if self._module.job is not None and self._module.job is self._simulated_job:
+            raise RuntimeError("Capture results require a hardware run")
+        return pickle.dumps(self._module.get_capture_update(label=label))
 
     def exposed_get_results(self, timeout=10):
-        if self._module.job is not None and self._module.job is self._simulated_job:
-            raise RuntimeError("Acquisition results require a hardware run")
+        # The driver refuses simulated results except the MW kinds a loopback makes.
         return pickle.dumps(self._module.get_results(timeout=timeout))
 
     def exposed_get_status(self):
@@ -129,9 +239,11 @@ class Service(ServiceBase):
         self._simulated_job = None
 
     def close_server(self):
-        """Release QM resources before the usual Pylabnet process shutdown."""
+        """Release every session's QM before the usual Pylabnet process shutdown."""
         try:
             self.exposed_close()
+            if self._sessions is not None:
+                self._sessions.close_all()
         finally:
             super().close_server()
 
@@ -179,16 +291,70 @@ class Client(ClientBase):
     def align(self, *elements):
         return self._service.exposed_align(*elements)
 
-    def execute(self, wait=True, timeout=None, *, simulate=False, duration=4000):
+    def execute(self, wait=True, timeout=None, *, simulate=False, duration=4000,
+                loopback=None, loopback_latency_ns=None):
         """Return {'job_id': str, 'simulated': bool}; the job stays on the server.
 
         A successful submission consumes the stack. For wait=False, poll
         get_status(). timeout is the hardware completion wait in seconds;
-        a timeout does not cancel the submitted job.
+        a timeout does not cancel the submitted job. A call longer than the RPC
+        timeout (300 s) fails on the client, so long jobs should use wait=False.
+        loopback: simulation only, [(output slot, output port, input slot,
+        input port), ...] wired together in the simulation.
         """
+        simulation = {}
+        if loopback is not None:
+            simulation["loopback"] = _pack(loopback)
+        if loopback_latency_ns is not None:
+            simulation["loopback_latency_ns"] = loopback_latency_ns
         return pickle.loads(self._service.exposed_execute(
-            wait=wait, timeout=timeout, simulate=simulate, duration=duration
+            wait=wait, timeout=timeout, simulate=simulate, duration=duration, **simulation
         ))
+
+    # ---- MW-FEM: outputs, readout, loops (see the Driver methods of the same names) ----
+    def create_new_mw_elem(self, pulse="const", mw_channel=None, **kwargs):
+        """MW output element; keywords as Driver.create_new_mw_elem."""
+        kwargs = {k: _pack(v) for k, v in kwargs.items()}
+        return self._service.exposed_create_new_mw_elem(pulse=pulse, mw_channel=mw_channel, **kwargs)
+
+    def set_mw_pulse(self, pulse=None, mw_channel=None, element=None, **creation):
+        """Queue one MW pulse; keywords as Driver.set_mw_pulse."""
+        creation = {k: _pack(v) for k, v in creation.items()}
+        return self._service.exposed_set_mw_pulse(pulse=pulse, mw_channel=mw_channel, element=element,
+                                                  **creation)
+
+    def create_new_mw_readout_elem(self, mw_channel=None, ai_channel=None, **kwargs):
+        """MW readout element (output pulse measured on a MW input); see the Driver."""
+        return self._service.exposed_create_new_mw_readout_elem(
+            mw_channel=mw_channel, ai_channel=ai_channel, **kwargs)
+
+    def loop_start(self, count, *, label=None, average=False):
+        """Open a loop on the OPX; return its label. Close it with loop_end()."""
+        return self._service.exposed_loop_start(count, label=label, average=average)
+
+    def loop_end(self):
+        return self._service.exposed_loop_end()
+
+    def set_mw_frequency(self, element, if_frequency_hz, *, loop=None):
+        """Queue a new IF (Hz): one value, or a list with one per iteration of `loop`."""
+        return self._service.exposed_set_mw_frequency(element, if_frequency_hz=_pack(if_frequency_hz), loop=loop)
+
+    def play_mw(self, element, *, amplitude_scale=1.0, loop=None):
+        """Queue a MW element's operation scaled by amplitude_scale (a value or per-iteration list)."""
+        return self._service.exposed_play_mw(element, amplitude_scale=_pack(amplitude_scale), loop=loop)
+
+    def measure_mw(self, element, label, *, amplitude_scale=1.0, loop=None, raw=False):
+        """Queue a demodulated (or raw, raw=True) MW measurement recorded as `label`."""
+        return self._service.exposed_measure_mw(element, label, amplitude_scale=_pack(amplitude_scale),
+                                                loop=loop, raw=raw)
+
+    def halt(self):
+        """Stop this client's running hardware job now; True if one was stopped."""
+        return self._service.exposed_halt()
+
+    def get_program_text(self):
+        """The last submitted QUA program as text."""
+        return self._service.exposed_get_program_text()
 
     def pulse_train(
         self, ao_channel, pulse_count, period_ns, amplitude=defaults.default_amplitude,
@@ -224,71 +390,28 @@ class Client(ClientBase):
             label=label,
         )
 
-    # MW-FEM methods. Nothing MW has a default: configure each MW port after
-    # build_stack(). Amplitudes are fractions of full scale (not volts), MW
-    # frequency arguments are IF in MHz, LO frequencies are Hz, power is dBm.
-
-    def configure_mw_output(
-        self, mw_port, *, band, upconverter_frequency, full_scale_power_dbm, fem_slot,
-        controller=defaults.default_controller, delay=0,
+    def capture_ai_pulses(
+        self, ai_channel, num_blocks, threshold_adc=-500, polarity="Below", *,
+        block_ns=16000, bin_ns=4, max_tags=64, fem_slot=defaults.default_fem_slot,
+        controller=defaults.default_controller, time_of_flight=28, label="capture",
     ):
-        """Set an MW output's band, LO (Hz) and full-scale power (dBm) for this sequence."""
-        return self._service.exposed_configure_mw_output(
-            mw_port=mw_port, band=band, upconverter_frequency=upconverter_frequency,
-            full_scale_power_dbm=full_scale_power_dbm, fem_slot=fem_slot,
-            controller=controller, delay=delay,
+        """Queue back-to-back blocks that send out a waveform only around pulses.
+
+        See Driver.capture_ai_pulses; read results with get_capture_update().
+        """
+        return self._service.exposed_capture_ai_pulses(
+            ai_channel=ai_channel, num_blocks=num_blocks, threshold_adc=threshold_adc,
+            polarity=polarity, block_ns=block_ns, bin_ns=bin_ns, max_tags=max_tags,
+            fem_slot=fem_slot, controller=controller, time_of_flight=time_of_flight,
+            label=label,
         )
 
-    def configure_mw_input(
-        self, mw_input, *, band, downconverter_frequency, fem_slot,
-        controller=defaults.default_controller,
-    ):
-        """Set an MW input's band and downconverter LO (Hz) for this sequence."""
-        return self._service.exposed_configure_mw_input(
-            mw_input=mw_input, band=band, downconverter_frequency=downconverter_frequency,
-            fem_slot=fem_slot, controller=controller,
-        )
-
-    def create_new_mw_elem(
-        self, pulse="const", mw_port=None, amplitude=None, length=defaults.default_length,
-        wave_function=None, frequency=0.0, gauss_sd=None, *, fem_slot,
-        controller=defaults.default_controller, wave_function_q=None,
-    ):
-        return self._service.exposed_create_new_mw_elem(
-            pulse=pulse, mw_port=mw_port, amplitude=amplitude, length=length,
-            wave_function=_encode_samples(wave_function), frequency=frequency,
-            gauss_sd=gauss_sd, fem_slot=fem_slot, controller=controller,
-            wave_function_q=_encode_samples(wave_function_q),
-        )
-
-    def set_mw_pulse(
-        self, pulse=None, mw_port=None, element=None, amplitude=None,
-        length=defaults.default_length, wave_function=None, frequency=0.0, gauss_sd=None, *,
-        fem_slot=None, controller=defaults.default_controller, wave_function_q=None,
-    ):
-        """Queue one MW pulse; amplitude is a fraction of full scale, IF in MHz."""
-        return self._service.exposed_set_mw_pulse(
-            pulse=pulse, mw_port=mw_port, element=element, amplitude=amplitude,
-            length=length, wave_function=_encode_samples(wave_function),
-            frequency=frequency, gauss_sd=gauss_sd, fem_slot=fem_slot,
-            controller=controller, wave_function_q=_encode_samples(wave_function_q),
-        )
-
-    def measure_mw_iq(
-        self, mw_port, mw_input, amplitude, length=1000, *, fem_slot, frequency=0.0,
-        pulse="const", gauss_sd=None, time_of_flight=28,
-        controller=defaults.default_controller, label="mw_iq", adc_trace=False,
-    ):
-        """Queue an MW readout; get_results()[label] holds I, Q (and adc_I/adc_Q)."""
-        return self._service.exposed_measure_mw_iq(
-            mw_port=mw_port, mw_input=mw_input, amplitude=amplitude, length=length,
-            fem_slot=fem_slot, frequency=frequency, pulse=pulse, gauss_sd=gauss_sd,
-            time_of_flight=time_of_flight, controller=controller, label=label,
-            adc_trace=adc_trace,
-        )
+    def get_capture_update(self, label="capture"):
+        """Return pulses, gaps and progress since the last call; works while running."""
+        return pickle.loads(self._service.exposed_get_capture_update(label=label))
 
     def get_results(self, timeout=10):
-        """Fetch completed ADC/count/MW I-Q streams as local dictionaries/lists."""
+        """Fetch completed ADC/count streams as local dictionaries/lists."""
         return pickle.loads(self._service.exposed_get_results(timeout=timeout))
 
     def get_status(self):
@@ -307,10 +430,15 @@ class Client(ClientBase):
         """
         return pickle.loads(self._service.exposed_get_simulated_samples())
 
-    def close(self):
-        """Stop/release the driver's QM resources; leave the RPC server available.
+    def get_module_usage(self):
+        """Return {(controller, slot): {"owner": "host:port", "since": epoch s}}
+        for every module currently held by any session on this server."""
+        return pickle.loads(self._service.exposed_get_module_usage())
 
-        This affects the shared driver, including jobs submitted by other clients.
-        It does not disconnect this client. close_server() stops the whole server.
+    def close(self):
+        """Stop this client's job and free its modules; stay connected.
+
+        Other clients' jobs are not affected. close_server() stops the whole
+        server and every client's jobs.
         """
         return self._service.exposed_close()

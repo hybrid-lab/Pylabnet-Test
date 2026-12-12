@@ -25,27 +25,61 @@ default_amplitude = 0.1  # V into a 50-ohm load
 input_offsets_v = {
 }
 
-# MW-FEM (slots 1/2) hardware limits, used only for validation. There are deliberately
-# NO default MW frequencies, powers or amplitudes: after build_stack(), a script must
-# call configure_mw_output()/configure_mw_input() for every MW port it uses, choosing
-# band, LO frequency and full-scale power for its own setup. Start at low power.
-mw_fem_slots = (1, 2)
-mw_bands_hz = {1: (50e6, 5.5e9), 2: (4.5e9, 7.5e9), 3: (6.5e9, 10.5e9)}  # output ranges
-mw_full_scale_power_dbm_range = (-11, 16)  # 1 dB steps; QOP 3.7+ allows up to 18
-mw_max_if_hz = 400e6  # each upconverter covers an ~800 MHz sub-band around its LO
-# Coupled port pairs must share a band, or be one band 1 and one band 3.
-# ("out", n) is analog output n, ("in", n) is analog input n.
-mw_coupled_ports = (
-    (("out", 1), ("in", 1)), (("out", 2), ("out", 3)), (("out", 4), ("out", 5)),
-    (("out", 6), ("out", 7)), (("out", 8), ("in", 2)),
-)
+
+# ----------------------------------------------------------------------------------------
+# MW-FEM (slots 1 and 2): outputs, and inputs for readout (Driver.create_new_mw_readout_elem).
+# ----------------------------------------------------------------------------------------
+# Hardware facts, from Quantum Machines' docs (OPX1000 FEMs guide, QM docs v1.2.6, and
+# OPX1000 hardware specifications, v1.4.1). The driver uses them as absolute limits.
+mw_slots = (1, 2)
+mw_output_ports = range(1, 9)
+mw_bands_hz = {  # band: (lowest Hz, highest Hz). Bands overlap on purpose.
+    1: (50e6, 5.5e9),
+    2: (4.5e9, 7.5e9),
+    3: (6.5e9, 10.5e9),
+}
+mw_full_scale_power_dbm_range = (-11, 16)  # integer dBm, 1 dB steps (QOP >= 3.3)
+# Output pairs that must share a band (or be bands 1 and 3).
+mw_coupled_output_pairs = ((2, 3), (4, 5), (6, 7))
+# MW inputs (readout). Each input shares its band with one output: (output, input) pairs.
+mw_input_ports = (1, 2)
+mw_coupled_output_input_pairs = ((1, 1), (8, 2))
+mw_input_gain_db_range = (0, 32)  # integer dB (MW-FEM spec sheet, QOP 3.8)
+min_time_of_flight_ns = 28  # QOP 3.8 refuses less; must also be a multiple of 4 ns
+# QM's docs do not state the largest allowed MW intermediate frequency. This is a
+# conservative driver cap, not a documented hardware number.
+mw_max_abs_if_hz = 400e6
+
+# MW SAFETY ALLOWLIST -- READ BEFORE EDITING.
+# The driver refuses ALL microwave output unless the (slot, output port) is listed here.
+# Each entry says what may safely reach whatever is connected to that port:
+#   min_frequency_hz / max_frequency_hz: every frequency the port will emit -- the
+#       upconverter (LO) frequency itself, which leaks even with no pulse playing,
+#       and LO - |IF| .. LO + |IF| -- must lie inside this window.
+#   max_power_dbm: highest peak power (dBm into 50 ohm) a pulse may reach. A pulse's peak
+#       is full_scale_power_dbm + 20*log10(peak |I + jQ|). full_scale_power_dbm itself
+#       may not exceed this either (or must be -11, the hardware minimum, if this is lower).
+# Set these from the datasheet of the device on that port, include any amplifiers or
+# attenuators in between, and leave a margin. Remove the entry when the device is removed.
+# Example (NOT enabled):
+#   (1, 1): {"min_frequency_hz": 4.0e9, "max_frequency_hz": 4.5e9, "max_power_dbm": -20},
+mw_output_limits = {
+    # X-band toolkit (atoms-circuits-scripts, xband_config/wiring.yaml and limits.yaml), MW-FEM slot 1.
+    # Readout, AO1 -> RT attenuator -> diplexer high-pass arm -> fridge: upconverter 7.0 GHz +- 400 MHz IF.
+    # 0 dBm = limits.yaml opx_output.port_cap_dbm (the toolkit's own per-port cap).
+    (1, 1): {"min_frequency_hz": 6.6e9, "max_frequency_hz": 7.4e9, "max_power_dbm": 0},
+    # Qubit drive, AO4 -> LPF -> diplexer low-pass arm -> fridge: upconverters 3.4 GHz (f01) and 3.2 GHz (e->f),
+    # each +- 400 MHz IF. 0 dBm as above.
+    (1, 4): {"min_frequency_hz": 2.8e9, "max_frequency_hz": 3.8e9, "max_power_dbm": 0},
+}
 
 
 def make_config():
     """Return a fresh, independent full QUA config for the installed modules."""
     fems = {
-        # Installed MW-FEMs are declared with no ports. Ports are added per sequence
-        # by Driver.configure_mw_output()/configure_mw_input(); see limits above.
+        # MW-FEMs start with no configured ports, so opening a QM emits nothing from them.
+        # Driver.create_new_mw_elem adds a port only when a pulse on it is requested,
+        # and only within mw_output_limits above.
         1: {"type": "MW", "analog_outputs": {}},
         2: {"type": "MW", "analog_outputs": {}},
     }

@@ -6,14 +6,16 @@ JSON supplies device_id and optionally a JSON boolean dummy; its ip_address
 field is unused. Launcher ip/port fields refer to the Pylabnet RPC endpoint.
 """
 
+from rpyc.utils.helpers import classpartial
+
 from pylabnet.hardware.quantum_machines import OPX1000
-from pylabnet.network.client_server.OPX1000 import Client, Service
+from pylabnet.network.client_server.OPX1000 import Client, Service, Sessions
 from pylabnet.network.core.generic_server import GenericServer
 from pylabnet.utils.helper_methods import get_ip, load_device_config
 
 
 def launch(**kwargs):
-    """Create Driver -> Service -> GenericServer, then start listening.
+    """Create Sessions -> per-connection Service -> GenericServer; start listening.
 
     kwargs: config (device config basename), port (RPC listening port),
     logger (optional Pylabnet logger). Construction does not connect to QOP;
@@ -33,14 +35,21 @@ def launch(**kwargs):
     if not isinstance(dummy, bool):
         raise ValueError("dummy must be a JSON boolean (true or false)")
 
-    driver = OPX1000.Driver(device_name=device_id, logger=logger, dummy=dummy)
+    def make_driver(module_lock, owner):
+        return OPX1000.Driver(device_name=device_id, logger=logger, dummy=dummy,
+                              module_lock=module_lock, owner=owner)
+
+    # Fail at launch, not at first connection, if the driver can't be built
+    # (for example an unsafe MW entry in OPX1000Config).
+    make_driver(OPX1000.ModuleLock(), "launch check").close()
+    sessions = Sessions(make_driver)
+    # Passing a class (not an instance) makes rpyc build one Service, and so
+    # one driver session, per client connection.
+    service = classpartial(Service, sessions, logger=logger)
     try:
-        service = Service()
-        service.assign_module(module=driver)
-        service.assign_logger(logger=logger)
         server = GenericServer(service=service, host=get_ip(), port=kwargs["port"])
         server.start()
     except Exception:
-        driver.close()
+        sessions.close_all()
         raise
     return server
