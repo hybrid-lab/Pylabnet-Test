@@ -1,0 +1,303 @@
+""" Offline tests of the sequence recorder and viewer on fake clients; no hardware.
+Run: QT_QPA_PLATFORM=offscreen python -m unittest pylabnet.scripts.data_center.tests.test_sequence_viewer """
+
+import json
+import os
+import sys
+import tempfile
+import time
+import unittest
+
+import numpy as np
+from PyQt5 import QtWidgets
+
+from pylabnet.scripts.data_center.sequence_viewer import (
+    ChannelInfo, SequenceRecorder, SequenceViewer, Shot, stairs)
+from pylabnet.scripts.data_center.tests.fake_sequence_clients import (
+    FAKE_CHANNELS, FakeNIClient, FakeNIServer, FakeOPXClient, FakeOPXServer, demo_pattern, make_client, ni_record)
+
+app = QtWidgets.QApplication.instance() or QtWidgets.QApplication(sys.argv[:1])
+T0 = 1.7e9
+
+
+class Clock:
+    def __init__(self):
+        self.t = T0
+
+    def __call__(self):
+        return self.t
+
+
+def make_recorder(with_opx=True):
+    clock = Clock()
+    ni = FakeNIServer(clock=clock)
+    clients = {'ni': make_client(FakeNIClient, ni)}
+    if with_opx:
+        clients['opx'] = make_client(FakeOPXClient, FakeOPXServer())
+    recorder = SequenceRecorder(clients, channels=ChannelInfo(FAKE_CHANNELS))
+    recorder._sources = recorder._connect()
+    return recorder, ni, clock
+
+
+def advance(recorder, clock, seconds, step=0.05):
+    for _ in range(int(round(seconds / step))):
+        clock.t += step
+        recorder.poll(slow=True)
+
+
+class ShotTests(unittest.TestCase):
+    def test_rate_fitted_from_pairs(self):
+        shot = Shot(0, 'step')
+        for k in range(10):
+            shot.t_pc.append(T0 + 0.1 * k)
+            shot.position.append(1 + int(5000 * 0.1 * k))
+        self.assertAlmostEqual(shot.rate_hz(), 5000, delta=1)
+        self.assertAlmostEqual(shot.t0(), T0, delta=1e-3)
+
+    def test_regeneration_cursor_wraps(self):
+        shot = Shot(0, 'pattern', 1000.0, {'id': 'x', 'n_samples': 2000, 'sample_rate': 1000.0, 'regeneration': True})
+        shot.t_pc, shot.position = [T0 + 1], [1000]
+        self.assertAlmostEqual(shot.cursor(T0 + 5.5), 1.5, places=6)
+
+
+class RecorderTests(unittest.TestCase):
+    def test_pattern_shot_and_record(self):
+        recorder, ni, clock = make_recorder()
+        ni.arm(demo_pattern(seconds=1.0))
+        advance(recorder, clock, 0.5)
+        snap = recorder.snapshot()
+        self.assertEqual([s['kind'] for s in snap['shots']], ['pattern'])
+        self.assertEqual(len(snap['patterns']), 1)
+        self.assertAlmostEqual(recorder._shots[0].t0(), T0, delta=0.01)
+        self.assertEqual(snap['opx']['record']['clock_rate_hz'], 1e5)
+        self.assertEqual(snap['opx']['status']['status'], 'running')
+
+    def test_step_shots_events_and_monitor(self):
+        recorder, ni, clock = make_recorder()
+        ni.start_monitor(['ai0'])
+        for shot in range(2):
+            ni.start_counter()
+            advance(recorder, clock, 0.2)
+            ni.write('ao4', 1.0 + shot)
+            advance(recorder, clock, 0.3)
+            ni.stop_counter()
+            advance(recorder, clock, 0.1)
+        ni.start_counter()
+        advance(recorder, clock, 0.1)
+        snap = recorder.snapshot()
+        self.assertEqual(len(recorder._shots), 3)
+        # Only the newest two shots are drawn; each write lands 0.2 s into its shot
+        self.assertEqual([e[0] for e in snap['events']], [1])
+        self.assertAlmostEqual(snap['events'][0][1], 0.2, delta=0.03)
+        self.assertEqual([s['index'] for s in snap['shots']], [1, 2])
+        indexes = [seg[0] for seg in snap['monitor']['segments']]
+        self.assertEqual(indexes, [1, 2])
+        t, data = snap['monitor']['segments'][0][1:]
+        self.assertAlmostEqual(t[0], 0.0, delta=0.05)
+        self.assertAlmostEqual(data[0, -1], 2.0)
+
+    def test_counter_drop_without_disappearing_starts_new_shot(self):
+        recorder, ni, clock = make_recorder()
+        ni.start_counter()
+        advance(recorder, clock, 0.3)
+        ni.start_counter()
+        advance(recorder, clock, 0.1)
+        self.assertEqual(len(recorder._shots), 2)
+
+    def test_fitted_rate_without_opx_record(self):
+        recorder, ni, clock = make_recorder(with_opx=False)
+        ni.start_counter()
+        advance(recorder, clock, 0.5)
+        self.assertAlmostEqual(recorder._shots[0].rate_hz(), 1e5, delta=1e3)
+
+    def test_failing_client_is_skipped(self):
+        recorder, ni, clock = make_recorder()
+        warnings = []
+        recorder.log.warn = warnings.append
+
+        def broken():
+            raise ConnectionError('gone')
+        recorder._sources[0].client.get_output_position = broken
+        ni.arm(demo_pattern(seconds=1.0))
+        advance(recorder, clock, 0.5)
+        self.assertEqual(len([w for w in warnings if 'get_output_position' in w]), 1)
+        self.assertIn('get_output_position', recorder._sources[0].dropped)
+        self.assertEqual(len(recorder.snapshot()['patterns']), 1)    # other methods still work
+
+    def test_own_connections(self):
+        recorder, ni, clock = make_recorder()
+        self.assertTrue(all(src.client is not c for src, c in zip(recorder._sources, recorder.clients.values())))
+
+    def test_save_layout(self):
+        recorder, ni, clock = make_recorder()
+        record = demo_pattern(seconds=0.5)
+        ni.arm(record)
+        ni.start_monitor(['ai0', 'ai1'])
+        ni.write('ao4', 0.5)
+        advance(recorder, clock, 0.3)
+        ni.arm(record)            # same pattern again: still one file
+        advance(recorder, clock, 0.3)
+        with tempfile.TemporaryDirectory() as folder:
+            path = recorder.save(folder)
+            self.assertEqual(path, os.path.join(folder, 'sequence'))
+            files = sorted(os.listdir(path))
+            self.assertEqual(files, sorted([f'record_{record["id"]}.npz', 'record_opxclock0001.npz',
+                                            'events.json', 'monitor.npz']))
+            with np.load(os.path.join(path, f'record_{record["id"]}.npz')) as z:
+                np.testing.assert_array_equal(z['ao0_index'], record['channels']['ao0']['index'])
+                np.testing.assert_array_equal(z['dio1_value'], record['channels']['dio1']['value'])
+                meta = json.loads(str(z['meta']))
+                self.assertEqual(meta['device'], 'PXI1Slot6')
+                self.assertNotIn('channels', meta)
+            with open(os.path.join(path, 'events.json')) as f:
+                self.assertEqual(json.load(f)[0]['channel'], 'ao4')
+            with np.load(os.path.join(path, 'monitor.npz')) as z:
+                self.assertEqual(z['data'].shape[0], 2)
+                self.assertEqual(z['data'].shape[1], len(z['t_pc']))
+                self.assertEqual(list(z['channels']), ['ai0', 'ai1'])
+                self.assertEqual(float(z['rate_hz']), 1000.0)
+
+    def test_save_nothing_recorded(self):
+        recorder, ni, clock = make_recorder()
+        with tempfile.TemporaryDirectory() as folder:
+            self.assertIsNone(recorder.save(folder))
+            self.assertEqual(os.listdir(folder), [])
+
+    def test_thread_start_stop(self):
+        ni = FakeNIServer()
+        recorder = SequenceRecorder({'ni': make_client(FakeNIClient, ni)})
+        ni.start_counter()
+        recorder.start()
+        time.sleep(0.4)
+        recorder.stop()
+        self.assertFalse(recorder.isRunning())
+        self.assertTrue(recorder._shots)
+        self.assertIsNotNone(recorder.snapshot()['cursor'])
+
+    def test_unsupported_clients(self):
+        self.assertFalse(SequenceRecorder({'other': object()}).supported)
+
+
+class ChannelInfoTests(unittest.TestCase):
+    def test_labels_scales_and_pairs(self):
+        info = ChannelInfo(FAKE_CHANNELS)
+        self.assertEqual(info.label(info.key('PXI1Slot6', 'ao0')), 'MOT VCO')
+        self.assertEqual(info.label(info.key('PXI1Slot4', 'dio1')), 'REPUMP')
+        self.assertEqual(info.label(info.key('PXI1Slot6', 'ao9')), 'PXI1Slot6/ao9')
+        self.assertEqual(info.monitor_key('ai1'), 'ao5')
+        self.assertEqual(info.scales['ao4'], 10.0)
+
+    def test_without_module(self):
+        info = ChannelInfo()
+        self.assertEqual(info.label(info.key('PXI1Slot6', 'ao0')), 'PXI1Slot6/ao0')
+        self.assertEqual(info.monitor_key('ai0'), 'ai0')
+
+    def test_from_config_imports_and_survives_bad_module(self):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        with open(os.path.join(folder.name, 'fake_channels_for_test.py'), 'w') as f:
+            f.write("MOT_VCO_AO = 'ao0'\n")
+        sys.path.insert(0, folder.name)
+        self.addCleanup(sys.path.remove, folder.name)
+        self.addCleanup(sys.modules.pop, 'fake_channels_for_test', None)
+        config = {'sequence_viewer': {'channels_module': 'fake_channels_for_test'}}
+        self.assertEqual(ChannelInfo.from_config(config).label('ao0'), 'MOT VCO')
+        bad = {'sequence_viewer': {'channels_module': 'no_such_module_xyz'}}
+        self.assertEqual(ChannelInfo.from_config(bad).label('ao0'), 'ao0')
+        self.assertEqual(ChannelInfo.from_config(None).label('ao0'), 'ao0')
+
+
+class ViewerTests(unittest.TestCase):
+    def test_stairs(self):
+        x, y = stairs([0, 5, 9], [1, 2, 3], 12)
+        np.testing.assert_array_equal(x, [0, 5, 5, 9, 9, 12])
+        np.testing.assert_array_equal(y, [1, 1, 2, 2, 3, 3])
+
+    def test_step_mode_rows(self):
+        recorder, ni, clock = make_recorder()
+        ni.start_monitor(['ai0'])
+        ni.start_counter()
+        advance(recorder, clock, 0.1)
+        ni.write('ao4', 0.5)
+        ni.write('dio1', 1)
+        advance(recorder, clock, 0.3)
+        viewer = SequenceViewer(recorder)
+        viewer.update_view()
+        self.assertEqual(set(viewer.plots), {'ao4', 'dio1', 'OPX'})
+        # Coil row: setpoint in amps (0.5 V x 10 A/V) with the measured current in the same row
+        _, y = viewer.curves[('ao4', 'now')].getData()
+        self.assertAlmostEqual(float(y.max()), 5.0)
+        _, measured = viewer.curves[('ao4', 'monitor')].getData()
+        self.assertAlmostEqual(float(measured.max()), 5.0)
+        self.assertEqual(viewer.plots['ao4'].getAxis('left').labelText, 'MOT COIL 1')
+        self.assertEqual(viewer.opx_text.toPlainText(), 'clock 100 kHz - running')
+        # Next shot: the finished one stays as the faint preview
+        ni.stop_counter()
+        advance(recorder, clock, 0.1)
+        ni.start_counter()
+        advance(recorder, clock, 0.2)
+        viewer.update_view()
+        self.assertGreater(len(viewer.curves[('ao4', 'prev')].getData()[0]), 0)
+        self.assertIsNone(viewer.curves[('ao4', 'now')].getData()[0])
+        viewer.close()
+
+    def test_large_pattern_is_responsive(self):
+        recorder, ni, clock = make_recorder()
+        n = 1_000_000
+        idx = np.arange(0, n, 2)
+        ni.arm(ni_record({f'ao{i}': (idx, np.random.rand(len(idx))) for i in range(6)}, n))
+        advance(recorder, clock, 0.2)
+        viewer = SequenceViewer(recorder)
+        start = time.time()
+        viewer.update_view()
+        first = time.time() - start
+        start = time.time()
+        for _ in range(5):
+            viewer.update_view()
+            app.processEvents()
+        again = (time.time() - start) / 5
+        self.assertEqual(len(viewer.plots), 6 + 1)    # six channels and the OPX row
+        self.assertLess(again, 0.5, f'redraw took {again:.2f} s (first {first:.2f} s)')
+        viewer.close()
+
+
+class DataTakerHookTests(unittest.TestCase):
+    """ The DataTaker methods that wire the recorder in, on a stand-in for the DataTaker """
+
+    def make_taker(self, ni):
+        from types import SimpleNamespace
+        from pylabnet.scripts.data_center.take_data import DataTaker
+        taker = SimpleNamespace(
+            clients={'ni': make_client(FakeNIClient, ni)}, config={}, log=SimpleNamespace(error=print),
+            dataset=SimpleNamespace(), sequence_recorder=None, sequence_viewer=None)
+        for name in ('create_sequence_recorder', 'start_sequence_recorder', 'save_sequence'):
+            setattr(taker, name, getattr(DataTaker, name).__get__(taker))
+        return taker
+
+    def test_configure_run_stop_save(self):
+        ni = FakeNIServer()
+        taker = self.make_taker(ni)
+        taker.create_sequence_recorder()
+        self.assertIs(taker.dataset.sequence_recorder, taker.sequence_recorder)
+        ni.arm(demo_pattern(seconds=1.0))
+        taker.start_sequence_recorder()
+        time.sleep(0.4)
+        self.assertTrue(taker.sequence_viewer.isVisible())
+        taker.sequence_recorder.stop()
+        with tempfile.TemporaryDirectory() as folder:
+            taker.save_sequence('run', folder, 'abc')
+            found = [r for r, d, f in os.walk(folder) if os.path.basename(r) == 'sequence']
+            self.assertEqual(len(found), 1)
+            self.assertIn('abc', found[0])
+        taker.sequence_viewer.close()
+
+    def test_no_supporting_client_opens_no_window(self):
+        taker = self.make_taker(FakeNIServer())
+        taker.clients = {'other': object()}
+        taker.create_sequence_recorder()
+        taker.start_sequence_recorder()
+        self.assertIsNone(taker.sequence_viewer)
+
+
+if __name__ == '__main__':
+    unittest.main()

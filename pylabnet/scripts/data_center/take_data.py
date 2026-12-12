@@ -13,8 +13,9 @@ from PyQt5.QtCore import Qt
 
 from pylabnet.utils.logging.logger import LogHandler
 from pylabnet.gui.pyqt.external_gui import Window
-from pylabnet.utils.helper_methods import load_config, generic_save, unpack_launcher, save_metadata, load_script_config, find_client, get_ip
+from pylabnet.utils.helper_methods import load_config, generic_save, unpack_launcher, save_metadata, load_script_config, find_client, get_ip, get_dated_subdirectory_filepath
 from pylabnet.scripts.data_center import datasets
+from pylabnet.scripts.data_center.sequence_viewer import ChannelInfo, SequenceRecorder, SequenceViewer
 from PyQt5.QtWidgets import QLabel, QLineEdit, QPushButton
 
 
@@ -27,6 +28,8 @@ class DataTaker:
 
         self.log = LogHandler(logger)
         self.dataset = None
+        self.sequence_recorder = None
+        self.sequence_viewer = None
 
         # Instantiate GUI window
         self.gui = Window(
@@ -299,6 +302,7 @@ class DataTaker:
             self.log.error(error_msg)
             return
         self.sync_notes()
+        self.create_sequence_recorder()
 
         # Load input dict from GUI so it is accessible for config function.
         self.load_input_dict()
@@ -318,6 +322,33 @@ class DataTaker:
         self.gui.exp_preview.setStyleSheet('font: 10pt "Consolas"; '
                                            'color: rgb(255, 255, 255); '
                                            'background-color: rgb(50, 50, 50);')
+
+    def create_sequence_recorder(self):
+        """ Sets up the sequence recorder (a fresh one per Configure, with the channels module
+        reloaded) and hands it to the dataset, so scripts can save it with their data """
+        if self.sequence_recorder is not None:
+            self.sequence_recorder.stop()
+        try:
+            self.sequence_recorder = SequenceRecorder(
+                self.clients,
+                channels=ChannelInfo.from_config(self.config, self.log),
+                log=self.log
+            )
+        except Exception as e:
+            # The viewer is optional: a failure here must not stop the experiment
+            self.sequence_recorder = None
+            self.log.error(f'Sequence recorder not available: {type(e).__name__}: {e}')
+        self.dataset.sequence_recorder = self.sequence_recorder
+
+    def start_sequence_recorder(self):
+        """ Starts recording and opens the viewer when any client supports it """
+        recorder = self.sequence_recorder
+        if recorder is None or not recorder.supported:
+            return
+        recorder.start()
+        if self.sequence_viewer is None or not self.sequence_viewer.isVisible():
+            self.sequence_viewer = SequenceViewer(recorder)
+        self.sequence_viewer.show()
 
     def sync_notes(self):
         """ Copies the Notes tab text to dataset.notes. Runs in the GUI thread; scripts
@@ -343,6 +374,7 @@ class DataTaker:
             self.gui.run.setStyleSheet('background-color: red')
             self.gui.run.setText('Stop')
             self.log.info('Experiment started')
+            self.start_sequence_recorder()
 
             # Run update thread
             self.update_thread = UpdateThread(
@@ -424,6 +456,8 @@ class DataTaker:
         self.gui.run.setText('Run')
         self.log.info('Experiment stopped')
         self.update_thread.running = False
+        if self.sequence_recorder is not None:
+            self.sequence_recorder.stop()
         # Final redraw: a run shorter than REFRESH_RATE can end before the update thread fires
         self.dataset.update()
 
@@ -453,7 +487,17 @@ class DataTaker:
             unique_id=unique_id
         )
         save_metadata(self.log, filename, directory, True, unique_id)
+        self.save_sequence(filename, directory, unique_id)
         self.log.info('Data saved')
+
+    def save_sequence(self, filename, directory, unique_id):
+        """ Saves the recorded sequence in a folder of its own next to this save's files """
+        if self.sequence_recorder is None:
+            return
+        try:
+            self.sequence_recorder.save(get_dated_subdirectory_filepath(directory, f'{filename}_{unique_id}'))
+        except Exception as e:
+            self.log.error(f'Sequence not saved: {type(e).__name__}: {e}')
 
     def reload_config(self):
         """ Loads a new config file """
