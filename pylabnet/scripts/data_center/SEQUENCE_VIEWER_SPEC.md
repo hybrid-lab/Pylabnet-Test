@@ -156,7 +156,8 @@ quantum machine.
   `mot_coils.py`) are still shown, on a free-running time axis from the start of Run.
 - `save(folder)` writes `folder/sequence/`: `record_<id>.npz` per record
   (`np.savez_compressed`: each channel's `index`/`value`, plus `meta` = JSON of the
-  rest), `events.json`, `monitor.npz` (`data`, `t_pc`, `channels`, `rate_hz`). Same
+  rest), `events.json`, `monitor.npz` (`data`, `t_pc`, `channels`, `rate_hz`: the last 10 min at
+  full rate; `averaged_data`, `averaged_t_pc`, `averaged_rate_hz`: the whole run at 10 Hz). Same
   id twice = one file.
 - DataTaker creates the recorder at Configure and puts it on the dataset as
   `dataset.sequence_recorder`; starts it at Run, stops it at Stop; its own Save calls

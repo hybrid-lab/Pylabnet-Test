@@ -680,7 +680,7 @@ class SequenceViewer(QtWidgets.QMainWindow):
             if i < len(order) - 1:
                 plot.getAxis('bottom').setStyle(showValues=False)
             else:
-                plot.setLabel('bottom', 'sequence time', units='s')
+                self.time_axis_plot = plot
             cursor = pg.InfiniteLine(angle=90, movable=False, pen=pg.mkPen('w', width=1))
             plot.addItem(cursor)
             self.cursors.append(cursor)
@@ -715,6 +715,10 @@ class SequenceViewer(QtWidgets.QMainWindow):
             for which in ('now', 'prev', 'monitor', 'monitor_prev'):
                 x, y = traces.get(key, {}).get(which, ([], []))
                 self.curves[(key, which)].setData(x, y)
+        # A run with no sequence clock or pattern is drawn from Run start, so say so
+        free = bool(snap['shots']) and snap['shots'][-1]['kind'] == 'free'
+        if self.plots:
+            self.time_axis_plot.setLabel('bottom', 'time since Run' if free else 'sequence time', units='s')
         for cursor in self.cursors:
             cursor.setVisible(snap['cursor'] is not None)
             cursor.setValue(snap['cursor'] or 0)
