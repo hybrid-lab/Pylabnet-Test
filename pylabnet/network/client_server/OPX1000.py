@@ -63,11 +63,25 @@ def _peer_label(conn):
         return "unknown client"
 
 
+# Arguments that may hold lists; the client pickles them (see _pack) so the server
+# never keeps an RPC proxy to a client-side object.
+_PICKLED_ARGUMENTS = ("wave_function", "wave_function_i", "wave_function_q",
+                      "if_frequency_hz", "amplitude_scale", "loopback")
+
+
 def _decode_waveform(kwargs):
-    """Materialize waveform samples locally instead of retaining an RPC proxy."""
-    if kwargs.get("wave_function") is not None:
-        kwargs["wave_function"] = pickle.loads(kwargs["wave_function"])
+    """Materialize pickled arguments (waveform samples, value lists) locally."""
+    for name in _PICKLED_ARGUMENTS:
+        if isinstance(kwargs.get(name), bytes):
+            kwargs[name] = pickle.loads(kwargs[name])
     return kwargs
+
+
+def _pack(value):
+    """Pickle a list/tuple argument for the trip to the server; pass anything else."""
+    if isinstance(value, (list, tuple)):
+        return pickle.dumps([list(v) if isinstance(v, (list, tuple)) else v for v in value])
+    return value
 
 
 class Service(ServiceBase):
@@ -119,12 +133,44 @@ class Service(ServiceBase):
     def exposed_align(self, *elements):
         return self._module.align(*elements)
 
-    def exposed_execute(self, wait=True, timeout=None, simulate=False, duration=4000):
+    def exposed_execute(self, wait=True, timeout=None, simulate=False, duration=4000, **simulation):
+        # simulation: loopback (pickled) and loopback_latency_ns, passed on only when given.
+        simulation = {k: v for k, v in _decode_waveform(simulation).items() if v is not None}
         job = self._module.execute(
-            wait=wait, timeout=timeout, simulate=simulate, duration=duration
+            wait=wait, timeout=timeout, simulate=simulate, duration=duration, **simulation
         )
         self._simulated_job = job if simulate else None
         return pickle.dumps({"job_id": str(job.id), "simulated": bool(simulate)})
+
+    def exposed_create_new_mw_elem(self, **kwargs):
+        return self._module.create_new_mw_elem(**_decode_waveform(kwargs))
+
+    def exposed_set_mw_pulse(self, **kwargs):
+        return self._module.set_mw_pulse(**_decode_waveform(kwargs))
+
+    def exposed_create_new_mw_readout_elem(self, **kwargs):
+        return self._module.create_new_mw_readout_elem(**kwargs)
+
+    def exposed_loop_start(self, count, label=None, average=False):
+        return self._module.loop_start(count, label=label, average=average)
+
+    def exposed_loop_end(self):
+        return self._module.loop_end()
+
+    def exposed_set_mw_frequency(self, element, **kwargs):
+        return self._module.set_mw_frequency(element, **_decode_waveform(kwargs))
+
+    def exposed_play_mw(self, element, **kwargs):
+        return self._module.play_mw(element, **_decode_waveform(kwargs))
+
+    def exposed_measure_mw(self, element, label, **kwargs):
+        return self._module.measure_mw(element, label, **_decode_waveform(kwargs))
+
+    def exposed_halt(self):
+        return self._module.halt()
+
+    def exposed_get_program_text(self):
+        return self._module.get_program_text()
 
     def exposed_pulse_train(self, **kwargs):
         return self._module.pulse_train(**kwargs)
@@ -144,8 +190,7 @@ class Service(ServiceBase):
         return pickle.dumps(self._module.get_capture_update(label=label))
 
     def exposed_get_results(self, timeout=10):
-        if self._module.job is not None and self._module.job is self._simulated_job:
-            raise RuntimeError("Acquisition results require a hardware run")
+        # The driver refuses simulated results except the MW kinds a loopback makes.
         return pickle.dumps(self._module.get_results(timeout=timeout))
 
     def exposed_get_status(self):
@@ -246,16 +291,70 @@ class Client(ClientBase):
     def align(self, *elements):
         return self._service.exposed_align(*elements)
 
-    def execute(self, wait=True, timeout=None, *, simulate=False, duration=4000):
+    def execute(self, wait=True, timeout=None, *, simulate=False, duration=4000,
+                loopback=None, loopback_latency_ns=None):
         """Return {'job_id': str, 'simulated': bool}; the job stays on the server.
 
         A successful submission consumes the stack. For wait=False, poll
         get_status(). timeout is the hardware completion wait in seconds;
-        a timeout does not cancel the submitted job.
+        a timeout does not cancel the submitted job. A call longer than the RPC
+        timeout (300 s) fails on the client, so long jobs should use wait=False.
+        loopback: simulation only, [(output slot, output port, input slot,
+        input port), ...] wired together in the simulation.
         """
+        simulation = {}
+        if loopback is not None:
+            simulation["loopback"] = _pack(loopback)
+        if loopback_latency_ns is not None:
+            simulation["loopback_latency_ns"] = loopback_latency_ns
         return pickle.loads(self._service.exposed_execute(
-            wait=wait, timeout=timeout, simulate=simulate, duration=duration
+            wait=wait, timeout=timeout, simulate=simulate, duration=duration, **simulation
         ))
+
+    # ---- MW-FEM: outputs, readout, loops (see the Driver methods of the same names) ----
+    def create_new_mw_elem(self, pulse="const", mw_channel=None, **kwargs):
+        """MW output element; keywords as Driver.create_new_mw_elem."""
+        kwargs = {k: _pack(v) for k, v in kwargs.items()}
+        return self._service.exposed_create_new_mw_elem(pulse=pulse, mw_channel=mw_channel, **kwargs)
+
+    def set_mw_pulse(self, pulse=None, mw_channel=None, element=None, **creation):
+        """Queue one MW pulse; keywords as Driver.set_mw_pulse."""
+        creation = {k: _pack(v) for k, v in creation.items()}
+        return self._service.exposed_set_mw_pulse(pulse=pulse, mw_channel=mw_channel, element=element,
+                                                  **creation)
+
+    def create_new_mw_readout_elem(self, mw_channel=None, ai_channel=None, **kwargs):
+        """MW readout element (output pulse measured on a MW input); see the Driver."""
+        return self._service.exposed_create_new_mw_readout_elem(
+            mw_channel=mw_channel, ai_channel=ai_channel, **kwargs)
+
+    def loop_start(self, count, *, label=None, average=False):
+        """Open a loop on the OPX; return its label. Close it with loop_end()."""
+        return self._service.exposed_loop_start(count, label=label, average=average)
+
+    def loop_end(self):
+        return self._service.exposed_loop_end()
+
+    def set_mw_frequency(self, element, if_frequency_hz, *, loop=None):
+        """Queue a new IF (Hz): one value, or a list with one per iteration of `loop`."""
+        return self._service.exposed_set_mw_frequency(element, if_frequency_hz=_pack(if_frequency_hz), loop=loop)
+
+    def play_mw(self, element, *, amplitude_scale=1.0, loop=None):
+        """Queue a MW element's operation scaled by amplitude_scale (a value or per-iteration list)."""
+        return self._service.exposed_play_mw(element, amplitude_scale=_pack(amplitude_scale), loop=loop)
+
+    def measure_mw(self, element, label, *, amplitude_scale=1.0, loop=None, raw=False):
+        """Queue a demodulated (or raw, raw=True) MW measurement recorded as `label`."""
+        return self._service.exposed_measure_mw(element, label, amplitude_scale=_pack(amplitude_scale),
+                                                loop=loop, raw=raw)
+
+    def halt(self):
+        """Stop this client's running hardware job now; True if one was stopped."""
+        return self._service.exposed_halt()
+
+    def get_program_text(self):
+        """The last submitted QUA program as text."""
+        return self._service.exposed_get_program_text()
 
     def pulse_train(
         self, ao_channel, pulse_count, period_ns, amplitude=defaults.default_amplitude,

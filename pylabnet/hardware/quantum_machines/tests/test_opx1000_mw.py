@@ -21,12 +21,17 @@ class MwSafetyTests(unittest.TestCase):
             self.driver.create_new_mw_elem(**{"mw_channel": 1, **OK, **kwargs})
         self.assertEqual(self.driver.config, before)
 
-    def test_shipped_config_enables_no_mw_output(self):
-        self.assertEqual(OPX1000Config.mw_output_limits, {})
+    def test_shipped_config_enables_only_the_listed_mw_outputs(self):
+        # Only the X-band readout (slot 1 output 1) and drive (slot 1 output 4) ports are listed.
+        self.assertEqual(set(OPX1000Config.mw_output_limits), {(1, 1), (1, 4)})
         driver = OPX1000.Driver()
         driver.build_stack()
         with self.assertRaisesRegex(ValueError, "not enabled"):
-            driver.create_new_mw_elem(mw_channel=1, **OK)
+            driver.create_new_mw_elem(mw_channel=2, **OK)
+        with self.assertRaisesRegex(ValueError, "not enabled"):
+            driver.create_new_mw_elem(mw_channel=1, **dict(OK, fem_slot=2))
+        with self.assertRaisesRegex(ValueError, "mw_output_limits"):
+            driver.create_new_mw_elem(mw_channel=1, **OK)  # 4.2 GHz: outside the readout window
         fems = driver.config["controllers"]["con1"]["fems"]
         self.assertEqual(fems[1]["analog_outputs"], {})
         self.assertEqual(fems[2]["analog_outputs"], {})
@@ -124,11 +129,20 @@ class MwSafetyTests(unittest.TestCase):
             "band": 1, "full_scale_power_dbm": 16, "upconverters": {1: {"frequency": 4.2e9}}}
         with self.assertRaises(ValueError):
             OPX1000.Driver(hardware_config=config, mw_output_limits=deepcopy(LIMITS))
+        with self.assertRaisesRegex(ValueError, "max_power_dbm"):
+            OPX1000.Driver(hardware_config=config)  # shipped limits: port 1 is listed, but at 0 dBm
+        unlisted = OPX1000Config.make_config()
+        unlisted["controllers"]["con1"]["fems"][1]["analog_outputs"][2] = {
+            "band": 1, "full_scale_power_dbm": -11, "upconverters": {1: {"frequency": 4.2e9}}}
         with self.assertRaisesRegex(ValueError, "not enabled"):
-            OPX1000.Driver(hardware_config=config)
+            OPX1000.Driver(hardware_config=unlisted)
+        # MW inputs are allowed now (readout), but only complete, valid ones.
         config = OPX1000Config.make_config()
         config["controllers"]["con1"]["fems"][1]["analog_inputs"] = {1: {}}
-        with self.assertRaisesRegex(ValueError, "only analog_outputs"):
+        with self.assertRaisesRegex(ValueError, "band"):
+            OPX1000.Driver(hardware_config=config, mw_output_limits=deepcopy(LIMITS))
+        config["controllers"]["con1"]["fems"][1]["digital_outputs"] = {}
+        with self.assertRaisesRegex(ValueError, "digital ports"):
             OPX1000.Driver(hardware_config=config, mw_output_limits=deepcopy(LIMITS))
 
     def test_bad_allowlist_entries_refused(self):

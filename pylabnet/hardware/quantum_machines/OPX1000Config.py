@@ -27,7 +27,7 @@ input_offsets_v = {
 
 
 # ----------------------------------------------------------------------------------------
-# MW-FEM (slots 1 and 2): output only. MW inputs/readout are not supported by the driver.
+# MW-FEM (slots 1 and 2): outputs, and inputs for readout (Driver.create_new_mw_readout_elem).
 # ----------------------------------------------------------------------------------------
 # Hardware facts, from Quantum Machines' docs (OPX1000 FEMs guide, QM docs v1.2.6, and
 # OPX1000 hardware specifications, v1.4.1). The driver uses them as absolute limits.
@@ -39,9 +39,13 @@ mw_bands_hz = {  # band: (lowest Hz, highest Hz). Bands overlap on purpose.
     3: (6.5e9, 10.5e9),
 }
 mw_full_scale_power_dbm_range = (-11, 16)  # integer dBm, 1 dB steps (QOP >= 3.3)
-# Output pairs that must share a band (or be bands 1 and 3). (Out1/In1 and Out8/In2 are
-# also coupled, but MW inputs are never configured by this driver.)
+# Output pairs that must share a band (or be bands 1 and 3).
 mw_coupled_output_pairs = ((2, 3), (4, 5), (6, 7))
+# MW inputs (readout). Each input shares its band with one output: (output, input) pairs.
+mw_input_ports = (1, 2)
+mw_coupled_output_input_pairs = ((1, 1), (8, 2))
+mw_input_gain_db_range = (0, 32)  # integer dB (MW-FEM spec sheet, QOP 3.8)
+min_time_of_flight_ns = 28  # QOP 3.8 refuses less; must also be a multiple of 4 ns
 # QM's docs do not state the largest allowed MW intermediate frequency. This is a
 # conservative driver cap, not a documented hardware number.
 mw_max_abs_if_hz = 400e6
@@ -60,6 +64,13 @@ mw_max_abs_if_hz = 400e6
 # Example (NOT enabled):
 #   (1, 1): {"min_frequency_hz": 4.0e9, "max_frequency_hz": 4.5e9, "max_power_dbm": -20},
 mw_output_limits = {
+    # X-band toolkit (atoms-circuits-scripts, xband_config/wiring.yaml and limits.yaml), MW-FEM slot 1.
+    # Readout, AO1 -> RT attenuator -> diplexer high-pass arm -> fridge: upconverter 7.0 GHz +- 400 MHz IF.
+    # 0 dBm = limits.yaml opx_output.port_cap_dbm (the toolkit's own per-port cap).
+    (1, 1): {"min_frequency_hz": 6.6e9, "max_frequency_hz": 7.4e9, "max_power_dbm": 0},
+    # Qubit drive, AO4 -> LPF -> diplexer low-pass arm -> fridge: upconverters 3.4 GHz (f01) and 3.2 GHz (e->f),
+    # each +- 400 MHz IF. 0 dBm as above.
+    (1, 4): {"min_frequency_hz": 2.8e9, "max_frequency_hz": 3.8e9, "max_power_dbm": 0},
 }
 
 

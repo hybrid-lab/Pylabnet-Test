@@ -131,6 +131,9 @@ def _qua():
     return qua
 
 
+# Result kinds that a simulation also produces (with a loopback); the LF kinds need hardware.
+SIMULATED_RESULT_KINDS = ("mw_demod", "mw_raw")
+
 # Result streams of one capture_ai_pulses() run, saved as "<label>__<name>".
 # ts: start time of every block. block, counts: one entry per block sent out.
 # tags: min(counts, max_tags) entries per block sent out. bins: num_bins each.
@@ -349,6 +352,10 @@ class Driver:
         self._last_result_specs = {}
         self._result_job = None
         self._capture_readers = {}
+        self._loops = {}  # label -> {"count", "average"} of this stack's loops
+        self._open_loops = []
+        self._job_simulated = False
+        self._last_program = None  # (QUA program, config) of the last submission
 
     def build_stack(self):
         """Start a fresh sequence, resetting generated definitions and counters.
@@ -361,6 +368,8 @@ class Driver:
         self.elems = []
         self.stack = []
         self._result_specs = {}
+        self._loops = {}
+        self._open_loops = []
         self.adding_to_stack = True
 
     def _require_stack(self):
@@ -505,6 +514,7 @@ class Driver:
         on hardware; no Python/RPC loop determines the pulse spacing.
         """
         self._require_stack()
+        self._require_no_loop("pulse_train")
         pulse_count = _integer(pulse_count, "pulse_count")
         period_ns, length = _duration_ns(period_ns), _duration_ns(length)
         gap = period_ns - length
@@ -605,7 +615,7 @@ class Driver:
         return band, full_scale
 
     @staticmethod
-    def _mw_check_coupled_bands(slot, outputs):
+    def _mw_check_coupled_bands(slot, outputs, inputs=None):
         for a, b in opx_cfg.mw_coupled_output_pairs:
             if a in outputs and b in outputs:
                 band_a, band_b = outputs[a]["band"], outputs[b]["band"]
@@ -614,6 +624,40 @@ class Driver:
                         "Slot {} outputs {} and {} are coupled: they must share a band or "
                         "use bands 1 and 3".format(slot, a, b)
                     )
+        for out, ai in opx_cfg.mw_coupled_output_input_pairs:
+            if out in outputs and ai in (inputs or {}):
+                if outputs[out]["band"] != inputs[ai]["band"]:
+                    raise ValueError(
+                        "Slot {} output {} and input {} are coupled: they must share a band".format(
+                            slot, out, ai)
+                    )
+
+    _MW_INPUT_KEYS = {"band", "downconverter_frequency", "sampling_rate", "gain_db", "shareable"}
+
+    @classmethod
+    def _mw_check_input(cls, slot, port, input_config):
+        """Validate one MW input port's config; return its band."""
+        if port not in opx_cfg.mw_input_ports:
+            raise ValueError("Slot {}: MW input must be one of {}".format(slot, opx_cfg.mw_input_ports))
+        if not isinstance(input_config, dict) or set(input_config) - cls._MW_INPUT_KEYS:
+            raise ValueError("MW input config may only use keys {}".format(sorted(cls._MW_INPUT_KEYS)))
+        band = input_config.get("band")
+        if isinstance(band, bool) or band not in opx_cfg.mw_bands_hz:
+            raise ValueError("MW input band must be one of {}".format(sorted(opx_cfg.mw_bands_hz)))
+        if "downconverter_frequency" not in input_config:
+            raise ValueError("Slot {} input {}: downconverter_frequency is required".format(slot, port))
+        down_hz = _whole_hz(input_config["downconverter_frequency"], "downconverter_frequency")
+        band_low, band_high = opx_cfg.mw_bands_hz[band]
+        if not band_low <= down_hz <= band_high:
+            raise ValueError("Slot {} input {}: downconverter {} Hz is outside band {} ({}-{} Hz)".format(
+                slot, port, down_hz, band, band_low, band_high))
+        if input_config.get("sampling_rate", 1e9) != 1e9:
+            raise ValueError("MW inputs run at 1 GS/s only")
+        low, high = opx_cfg.mw_input_gain_db_range
+        gain = _integer(input_config.get("gain_db", 0), "gain_db", minimum=low)
+        if gain > high:
+            raise ValueError("gain_db must be {}..{}".format(low, high))
+        return band
 
     @staticmethod
     def _mw_iq_samples(config, pulse_name):
@@ -663,29 +707,45 @@ class Driver:
         """Audit a whole QUA config. Refuses anything MW the allowlist doesn't permit,
         including content placed in hardware_config or edited into self.config directly."""
         mw_fems = {}
+        mw_inputs = {}
         for controller, control in config.get("controllers", {}).items():
             for slot, fem in control.get("fems", {}).items():
                 if fem.get("type") != "MW":
                     continue
-                if set(fem) - {"type", "analog_outputs"}:
+                if set(fem) - {"type", "analog_outputs", "analog_inputs"}:
                     raise ValueError(
-                        "MW-FEM slot {}: only analog_outputs are supported (MW inputs and "
-                        "digital ports are not)".format(slot)
+                        "MW-FEM slot {}: only analog_outputs and analog_inputs are supported "
+                        "(digital ports are not)".format(slot)
                     )
                 outputs = fem.get("analog_outputs", {})
                 bands = {}
                 for port, port_config in outputs.items():
                     band, _ = self._mw_check_port(slot, port, port_config)
                     bands[port] = {"band": band}
-                self._mw_check_coupled_bands(slot, bands)
+                inputs = fem.get("analog_inputs", {})
+                input_bands = {port: {"band": self._mw_check_input(slot, port, input_config)}
+                               for port, input_config in inputs.items()}
+                self._mw_check_coupled_bands(slot, bands, input_bands)
                 mw_fems[(controller, slot)] = outputs
+                mw_inputs[(controller, slot)] = inputs
 
         def is_mw(port_ref):
             return isinstance(port_ref, (tuple, list)) and tuple(port_ref[:2]) in mw_fems
 
         for name, element in config.get("elements", {}).items():
             if "MWOutput" in element:
-                raise ValueError("Element {}: MW inputs (MWOutput) are not supported".format(name))
+                # A readout element: measured on a MW input, and it must also play its pulse.
+                if "MWInput" not in element:
+                    raise ValueError("Element {}: a MW readout element (MWOutput) also needs "
+                                     "an MWInput".format(name))
+                in_ref = tuple(element["MWOutput"].get("port", ()))
+                if len(in_ref) != 3 or in_ref[:2] not in mw_fems or in_ref[2] not in mw_inputs[in_ref[:2]]:
+                    raise ValueError("Element {}: MWOutput port must be a configured "
+                                     "(controller, MW slot, input)".format(name))
+                tof = _integer(element.get("time_of_flight"), "time_of_flight",
+                               minimum=opx_cfg.min_time_of_flight_ns)
+                if tof % 4:
+                    raise ValueError("Element {}: time_of_flight must be a multiple of 4 ns".format(name))
             refs = []
             if "singleInput" in element:
                 refs.append(element["singleInput"].get("port"))
@@ -741,13 +801,41 @@ class Driver:
         if fem_slot is None or band is None or upconverter_frequency_hz is None:
             raise ValueError("MW pulses need explicit fem_slot, band and upconverter_frequency_hz")
         slot = _integer(fem_slot, "fem_slot")
+        length = _duration_ns(length)
+        fem, outputs, full_scale, if_hz = self._mw_output_setup(
+            controller, slot, channel, band, full_scale_power_dbm, upconverter,
+            upconverter_frequency_hz, if_frequency_hz)
+        i_wave, q_wave = self._mw_waveforms(
+            slot, channel, full_scale, pulse, fs_amplitude, length,
+            wave_function_i, wave_function_q, gauss_sd)
+
+        name, pulse_name, wf_i, wf_q = self._new_mw_names("mw", controller, slot, channel)
+        fem["analog_outputs"] = outputs
+        self.config["elements"][name] = {
+            "MWInput": {"port": (controller, slot, channel), "upconverter": upconverter},
+            "intermediate_frequency": int(if_hz),
+            "operations": {pulse: pulse_name},
+        }
+        self.config["pulses"][pulse_name] = {
+            "operation": "control", "length": length,
+            "waveforms": {"I": wf_i, "Q": wf_q},
+        }
+        self.config["waveforms"][wf_i] = i_wave
+        self.config["waveforms"][wf_q] = q_wave
+        self.elems.append(name)
+        return name
+
+    def _mw_output_setup(self, controller, slot, channel, band, full_scale_power_dbm,
+                         upconverter, upconverter_frequency_hz, if_frequency_hz):
+        """Check a MW output port for a new element. Return (fem, its new analog_outputs,
+        full scale dBm, IF Hz); self.config is not changed (the caller stores outputs)."""
         try:
             controller_config = self.config["controllers"][controller]
             fem = controller_config["fems"][slot]
         except KeyError:
             raise ValueError("Unknown controller/FEM: {} slot {}".format(controller, slot)) from None
         if controller_config.get("type") != "opx1000" or fem.get("type") != "MW":
-            raise ValueError("create_new_mw_elem requires an OPX1000 MW-FEM slot")
+            raise ValueError("MW elements require an OPX1000 MW-FEM slot")
         if channel not in opx_cfg.mw_output_ports:
             raise ValueError("mw_channel must be a MW output port 1-8")
         self._mw_port_limits(slot, channel)  # refuse early if the port isn't enabled
@@ -755,7 +843,6 @@ class Driver:
             raise ValueError("upconverter must be 1 or 2")
         lo_hz = _whole_hz(upconverter_frequency_hz, "upconverter_frequency_hz")
         if_hz = _whole_hz(if_frequency_hz, "if_frequency_hz")
-        length = _duration_ns(length)
 
         # Work on copies; self.config changes only after every check passes.
         outputs = deepcopy(fem.get("analog_outputs", {}))
@@ -778,9 +865,13 @@ class Driver:
         port_config["upconverters"][upconverter] = {"frequency": lo_hz}
         outputs[channel] = port_config
         band, full_scale = self._mw_check_port(slot, channel, port_config)
-        self._mw_check_coupled_bands(slot, outputs)
+        self._mw_check_coupled_bands(slot, outputs, fem.get("analog_inputs", {}))
         self._mw_check_span(slot, channel, band, lo_hz, if_hz)
+        return fem, outputs, full_scale, if_hz
 
+    def _mw_waveforms(self, slot, channel, full_scale, pulse, fs_amplitude, length,
+                      wave_function_i=None, wave_function_q=None, gauss_sd=None):
+        """Return the (I, Q) waveform definitions of a MW pulse, refused if too strong."""
         if pulse == "const":
             i_wave = {"type": "constant", "sample": _finite(fs_amplitude, "fs_amplitude")}
             q_wave = {"type": "constant", "sample": 0.0}
@@ -803,31 +894,96 @@ class Driver:
         probe = {"pulses": {"p": {"waveforms": {"I": "i", "Q": "q"}}},
                  "waveforms": {"i": i_wave, "q": q_wave}}
         self._mw_check_power(slot, channel, full_scale, *self._mw_iq_samples(probe, "p"))
+        return i_wave, q_wave
 
-        key = ("mw", controller, slot, channel)
+    def _new_mw_names(self, kind, controller, slot, channel):
+        """Unused (element, pulse, I waveform, Q waveform) names for a new MW element."""
+        key = (kind, controller, slot, channel)
         while True:
             self.elem_counters[key] += 1
-            name = "mw_{}_fem{}_ch{}_{}".format(controller, slot, channel, self.elem_counters[key])
-            pulse_name = name + "_pulse"
-            wf_i, wf_q = name + "_I_wf", name + "_Q_wf"
-            if (name not in self.config["elements"] and pulse_name not in self.config["pulses"]
-                    and wf_i not in self.config["waveforms"]
-                    and wf_q not in self.config["waveforms"]):
-                break
+            name = "{}_{}_fem{}_ch{}_{}".format(kind, controller, slot, channel, self.elem_counters[key])
+            names = (name, name + "_pulse", name + "_I_wf", name + "_Q_wf")
+            if (name not in self.config["elements"] and names[1] not in self.config["pulses"]
+                    and names[2] not in self.config["waveforms"]
+                    and names[3] not in self.config["waveforms"]):
+                return names
+
+    def create_new_mw_readout_elem(
+        self, mw_channel=None, ai_channel=None, *, fem_slot=None, band=None,
+        upconverter_frequency_hz=None, downconverter_frequency_hz=None, if_frequency_hz=0,
+        full_scale_power_dbm=-11, fs_amplitude=0.1, length=opx_cfg.default_length,
+        time_of_flight=opx_cfg.min_time_of_flight_ns, gain_db=0, upconverter=1,
+        controller=opx_cfg.default_controller,
+    ):
+        """Create a MW readout element: a constant pulse out of output mw_channel, measured
+        on MW input ai_channel (1 or 2). Return its unique name.
+
+        Output arguments are as in create_new_mw_elem (the output port must be in
+        mw_output_limits). The element has one operation, "readout": a measurement
+        pulse of `length` ns, I = fs_amplitude and Q = 0 (fractions of full scale), with
+        a digital marker (needed for raw ADC traces) and integration weights "cos",
+        "sin" and "minus_sin" over the whole pulse (for measure_mw). The input uses the
+        same band; downconverter_frequency_hz defaults to the upconverter frequency, so
+        the input sees the tone at its IF. time_of_flight: ns, >= 28, multiple of 4.
+        gain_db: the input's gain. All elements on one input in a stack must agree.
+        """
+        channel = _integer(mw_channel, "mw_channel")
+        ai = _integer(ai_channel, "ai_channel")
+        if fem_slot is None or band is None or upconverter_frequency_hz is None:
+            raise ValueError("MW readout needs explicit fem_slot, band and upconverter_frequency_hz")
+        slot = _integer(fem_slot, "fem_slot")
+        length = _duration_ns(length)
+        time_of_flight = _integer(time_of_flight, "time_of_flight", minimum=opx_cfg.min_time_of_flight_ns)
+        if time_of_flight % 4:
+            raise ValueError("time_of_flight must be a multiple of 4 ns")
+        fem, outputs, full_scale, if_hz = self._mw_output_setup(
+            controller, slot, channel, band, full_scale_power_dbm, upconverter,
+            upconverter_frequency_hz, if_frequency_hz)
+        down_hz = upconverter_frequency_hz if downconverter_frequency_hz is None else downconverter_frequency_hz
+        input_config = {"band": band, "downconverter_frequency": _whole_hz(down_hz, "downconverter_frequency_hz"),
+                        "sampling_rate": 1e9, "gain_db": gain_db}
+        self._mw_check_input(slot, ai, input_config)
+        inputs = deepcopy(fem.get("analog_inputs", {}))
+        if ai in inputs and inputs[ai] != input_config:
+            raise ValueError("Slot {} input {} is already set up as {} in this stack; all its "
+                             "readout elements must match".format(slot, ai, inputs[ai]))
+        inputs[ai] = input_config
+        self._mw_check_coupled_bands(slot, outputs, inputs)
+        i_wave, q_wave = self._mw_waveforms(slot, channel, full_scale, "const", fs_amplitude, length)
+
+        name, pulse_name, wf_i, wf_q = self._new_mw_names("mwro", controller, slot, channel)
+        marker = self._adc_gate_marker()
         fem["analog_outputs"] = outputs
+        fem["analog_inputs"] = inputs
+        weights = {"cos": (1.0, 0.0), "sin": (0.0, 1.0), "minus_sin": (0.0, -1.0)}
+        for key, (cosine, sine) in weights.items():
+            self.config.setdefault("integration_weights", {})[name + "_" + key] = {
+                "cosine": [(cosine, length)], "sine": [(sine, length)]}
         self.config["elements"][name] = {
             "MWInput": {"port": (controller, slot, channel), "upconverter": upconverter},
+            "MWOutput": {"port": (controller, slot, ai)},
             "intermediate_frequency": int(if_hz),
-            "operations": {pulse: pulse_name},
+            "time_of_flight": time_of_flight, "smearing": 0,
+            "operations": {"readout": pulse_name},
         }
         self.config["pulses"][pulse_name] = {
-            "operation": "control", "length": length,
-            "waveforms": {"I": wf_i, "Q": wf_q},
+            "operation": "measurement", "length": length,
+            "waveforms": {"I": wf_i, "Q": wf_q}, "digital_marker": marker,
+            "integration_weights": {key: name + "_" + key for key in weights},
         }
         self.config["waveforms"][wf_i] = i_wave
         self.config["waveforms"][wf_q] = q_wave
         self.elems.append(name)
         return name
+
+    def _adc_gate_marker(self):
+        """The reserved always-on digital marker that lets an input record raw ADC data."""
+        marker, value = "opx1000_adc_gate", {"samples": [(1, 0)]}
+        markers = self.config.setdefault("digital_waveforms", {})
+        if marker in markers and markers[marker] != value:
+            raise ValueError("Reserved ADC gate waveform has conflicting contents")
+        markers[marker] = value
+        return marker
 
     def set_mw_pulse(self, pulse=None, mw_channel=None, element=None, **creation):
         """Queue ONE finite MW pulse; return its element name.
@@ -851,6 +1007,136 @@ class Driver:
         if pulse not in operations:
             raise ValueError("Element has no operation named {}".format(pulse))
         self.stack.append(("play", element, pulse))
+        return element
+
+    # ------------------------------------------------------------------
+    # Loops on the OPX, and MW operations whose values change per iteration.
+    # A value "per iteration" is a list with one entry per iteration of an open
+    # loop, named by `loop`; the OPX indexes a QUA array with the loop counter.
+    # ------------------------------------------------------------------
+    def loop_start(self, count, *, label=None, average=False):
+        """Open a loop of `count` iterations on the OPX; return its label.
+
+        average=True makes it the averaging loop of the measurements inside it:
+        their results are averaged over it instead of kept per iteration (see
+        measure_mw). Close it with loop_end(). Loops nest.
+        """
+        self._require_stack()
+        count = _integer(count, "count")
+        if count > 2**31 - 1:
+            raise ValueError("Loop count exceeds the QUA integer range")
+        if label is None:
+            label = "loop{}".format(len(self._loops))
+        if not isinstance(label, str) or not label.isidentifier() or label in self._loops:
+            raise ValueError("Loop label must be a new identifier")
+        self._loops[label] = {"count": count, "average": bool(average)}
+        self._open_loops.append(label)
+        self.stack.append(("loop_start", label, count))
+        return label
+
+    def loop_end(self):
+        """Close the innermost open loop."""
+        self._require_stack()
+        if not self._open_loops:
+            raise RuntimeError("No open loop to end")
+        self.stack.append(("loop_end", self._open_loops.pop()))
+
+    def _per_iteration(self, values, loop, name, convert):
+        """A constant (loop None) or a list with one value per iteration of the open loop."""
+        if loop is None:
+            if isinstance(values, (list, tuple)):
+                raise ValueError("{}: a list of values needs loop=<label of an open loop>".format(name))
+            return convert(values)
+        if loop not in self._open_loops:
+            raise ValueError("{}: loop {!r} is not open".format(name, loop))
+        values = [convert(v) for v in values]
+        if len(values) != self._loops[loop]["count"]:
+            raise ValueError("{}: loop {!r} has {} iterations but {} values were given".format(
+                name, loop, self._loops[loop]["count"], len(values)))
+        return values
+
+    @staticmethod
+    def _scale(value):
+        value = _finite(value, "amplitude_scale")
+        if abs(value) > 1:
+            # Keeps the peak at or below the waveform's own, which the MW audit checked.
+            raise ValueError("amplitude_scale must be within [-1, 1]")
+        return value
+
+    def _mw_element(self, element, readout=False):
+        config = self.config["elements"].get(element)
+        if config is None or "MWInput" not in config or ("MWOutput" in config) != readout:
+            raise ValueError("Unknown MW {}element: {}".format("readout " if readout else "", element))
+        return config
+
+    def set_mw_frequency(self, element, if_frequency_hz, *, loop=None):
+        """Queue a new intermediate frequency (Hz) for a MW element: one value, or one
+        per iteration of the open loop `loop`. The tone is LO + IF. Every value is
+        checked against the port's band and mw_output_limits, like the element's own IF.
+        """
+        self._require_stack()
+        if "MWInput" not in self.config["elements"].get(element, {}):
+            raise ValueError("Unknown MW element: {}".format(element))
+        values = self._per_iteration(if_frequency_hz, loop, "if_frequency_hz",
+                                     lambda v: int(_whole_hz(v, "if_frequency_hz")))
+        self._check_mw_if(element, values if loop is not None else [values])
+        self.stack.append(("mw_frequency", element, values, loop))
+
+    def _check_mw_if(self, element, values):
+        config = self.config["elements"][element]
+        _, slot, port = config["MWInput"]["port"]
+        controller = config["MWInput"]["port"][0]
+        port_config = self.config["controllers"][controller]["fems"][slot]["analog_outputs"][port]
+        lo_hz = port_config["upconverters"][config["MWInput"].get("upconverter", 1)]["frequency"]
+        for if_hz in values:
+            self._mw_check_span(slot, port, port_config["band"], lo_hz, if_hz)
+
+    def play_mw(self, element, *, amplitude_scale=1.0, loop=None):
+        """Queue the (single) operation of a MW element, its waveform scaled by
+        amplitude_scale in [-1, 1]: one value, or one per iteration of open loop `loop`."""
+        self._require_stack()
+        operations = self._mw_element(element)["operations"]
+        if len(operations) != 1:
+            raise ValueError("play_mw needs an element with one operation")
+        scale = self._per_iteration(amplitude_scale, loop, "amplitude_scale", self._scale)
+        self.stack.append(("mw_play", element, next(iter(operations)), scale, loop))
+
+    def measure_mw(self, element, label, *, amplitude_scale=1.0, loop=None, raw=False):
+        """Queue the "readout" pulse of a MW readout element and record it as `label`.
+
+        raw=False: demodulate it, giving I and Q (dual demodulation with the element's
+        cos/sin/minus_sin weights; QUA integer-weight units). raw=True: the ADC trace,
+        I + jQ at the IF, one complex sample per ns (amplitude_scale must then be a
+        constant). Results (get_results) have one value per iteration of every loop
+        around the measurement, outermost first, except the averaging loop
+        (loop_start(average=True)), which is averaged over. The averaging loop must be
+        the outermost or the innermost of those loops; a raw trace may have no loop or
+        only the averaging loop. Each label is measured at one place in the stack.
+        """
+        self._check_result_label(label, in_loop=True)
+        config = self._mw_element(element, readout=True)
+        if loop is not None and raw:
+            raise ValueError("A raw trace takes one constant amplitude_scale")
+        scale = self._per_iteration(amplitude_scale, loop, "amplitude_scale", self._scale)
+        loops = [dict(self._loops[name], label=name) for name in self._open_loops]
+        averaging = [k for k, spec in enumerate(loops) if spec["average"]]
+        if len(averaging) > 1:
+            raise ValueError("A measurement can be inside at most one averaging loop")
+        if averaging and averaging[0] not in (0, len(loops) - 1):
+            raise ValueError("The averaging loop must be the outermost or the innermost loop around a measurement")
+        if raw and len(loops) - len(averaging):
+            raise ValueError("A raw trace can only be inside the averaging loop")
+        position = None
+        if averaging:
+            position = "outer" if averaging[0] == 0 else "inner"
+        length = self.config["pulses"][config["operations"]["readout"]]["length"]
+        self._result_specs[label] = {
+            "kind": "mw_raw" if raw else "mw_demod", "element": element,
+            "input": config["MWOutput"]["port"][2], "length_ns": length,
+            "shape": [spec["count"] for spec in loops if not spec["average"]],
+            "n_avg": loops[averaging[0]]["count"] if averaging else 1, "averaging": position,
+        }
+        self.stack.append(("mw_measure", element, label, scale, loop, bool(raw)))
         return element
 
     def _new_ai_element(self, ai_channel, length, fem_slot, controller, time_of_flight,
@@ -908,8 +1194,14 @@ class Driver:
         self.elems.append(name)
         return name, channel, output
 
-    def _check_result_label(self, label):
+    def _require_no_loop(self, what):
+        if self._open_loops:
+            raise ValueError("{} cannot be queued inside a loop_start() loop".format(what))
+
+    def _check_result_label(self, label, in_loop=False):
         self._require_stack()
+        if not in_loop:
+            self._require_no_loop("This acquisition")
         if not isinstance(label, str) or not label.isidentifier() or "__" in label:
             raise ValueError("Result label must be an identifier without double underscores")
         if label in self._result_specs:
@@ -1043,7 +1335,10 @@ class Driver:
     def _fetch_results(self, timeout):
         if self.job is None or self.job is not self._result_job or not self._last_result_specs:
             raise RuntimeError("No submitted acquisition results are available")
-        if self.job.get_status() != "Done":
+        if self._job_simulated:
+            if any(spec["kind"] not in SIMULATED_RESULT_KINDS for spec in self._last_result_specs.values()):
+                raise RuntimeError("Acquisition results require a hardware run")
+        elif self.job.get_status() != "Done":
             raise RuntimeError("Wait for the acquisition job to finish before fetching results")
         if not self.job.result_handles.wait_for_all_values(timeout=timeout):
             raise RuntimeError("Acquisition result streams did not complete")
@@ -1063,10 +1358,32 @@ class Driver:
                 data = data["value"]
             return data.reshape(-1)
 
+        def mw_values(name, dtype):
+            handle = self.job.result_handles.get(name)
+            if handle is None:
+                raise RuntimeError("Missing result stream: " + name)
+            data = handle.fetch_all()
+            if data is None:
+                raise RuntimeError("Empty result stream: " + name)
+            data = np.asarray(data)
+            if data.dtype.names and "value" in data.dtype.names:
+                data = data["value"]
+            return data.astype(dtype)
+
         results = {}
         for label, spec in self._last_result_specs.items():
             item = dict(spec)
-            if spec["kind"] == "adc":
+            if spec["kind"] == "mw_demod":
+                shape = tuple(spec["shape"])
+                for part in ("I", "Q"):
+                    item[part] = mw_values("{}__{}".format(label, part), float).reshape(shape).tolist()
+            elif spec["kind"] == "mw_raw":
+                trace = mw_values(label, complex).reshape(-1)
+                if trace.size != spec["length_ns"]:
+                    raise RuntimeError("MW trace {} has {} samples, expected {}".format(
+                        label, trace.size, spec["length_ns"]))
+                item["trace"] = trace.tolist()
+            elif spec["kind"] == "adc":
                 raw = values(label)
                 if raw.size != spec["length_ns"]:
                     raise RuntimeError("ADC sample count does not match the requested duration")
@@ -1127,14 +1444,71 @@ class Driver:
         self._require_stack()
         self.stack.append(("align", self._elements(elements)))
 
+    def _declare_mw(self, qua):
+        """Declare, before any statement, the loop counters, the per-iteration value
+        arrays and the measurement variables/streams of the MW operations."""
+        self._qua_loop_vars = {label: qua.declare(int) for label in self._loops}
+        self._qua_arrays = {}
+        self._qua_mw = {}
+        for k, op in enumerate(self.stack):
+            if op[0] == "mw_frequency" and op[3] is not None:
+                self._qua_arrays[k] = qua.declare(int, value=op[2])
+            elif op[0] in ("mw_play", "mw_measure") and op[4] is not None:
+                self._qua_arrays[k] = qua.declare(qua.fixed, value=op[3])
+            if op[0] == "mw_measure":
+                label, raw = op[2], op[5]
+                if raw:
+                    self._qua_mw[label] = {"adc": qua.declare_stream(adc_trace=True)}
+                else:
+                    self._qua_mw[label] = {
+                        "I": qua.declare(qua.fixed), "Q": qua.declare(qua.fixed),
+                        "I_stream": qua.declare_stream(), "Q_stream": qua.declare_stream()}
+
+    def _qua_value(self, k, values, loop):
+        """The constant, or this iteration's entry of the array declared for stack op k."""
+        if loop is None:
+            return values
+        return self._qua_arrays[k][self._qua_loop_vars[loop]]
+
+    @staticmethod
+    def _scaled(qua, operation, scale):
+        if isinstance(scale, float) and scale == 1.0:
+            return operation
+        return operation * qua.amp(scale)
+
     def _emit_stack(self, qua):
-        for op in self.stack:
+        open_loops = {}
+        for k, op in enumerate(self.stack):
             if op[0] == "play":
                 qua.play(op[2], op[1])
             elif op[0] == "wait":
                 qua.wait(op[1], *op[2])
             elif op[0] == "align":
                 qua.align(*op[1])
+            elif op[0] == "loop_start":
+                index = self._qua_loop_vars[op[1]]
+                context = qua.for_(index, 0, index < op[2], index + 1)
+                context.__enter__()
+                open_loops[op[1]] = context
+            elif op[0] == "loop_end":
+                open_loops.pop(op[1]).__exit__(None, None, None)
+            elif op[0] == "mw_frequency":
+                qua.update_frequency(op[1], self._qua_value(k, op[2], op[3]))
+            elif op[0] == "mw_play":
+                _, element, operation, scale, loop = op
+                qua.play(self._scaled(qua, operation, self._qua_value(k, scale, loop)), element)
+            elif op[0] == "mw_measure":
+                _, element, label, scale, loop, raw = op
+                pulse = self._scaled(qua, "readout", self._qua_value(k, scale, loop))
+                found = self._qua_mw[label]
+                if raw:
+                    qua.measure(pulse, element, adc_stream=found["adc"])
+                else:
+                    qua.measure(pulse, element,
+                                qua.dual_demod.full("cos", "sin", found["I"]),
+                                qua.dual_demod.full("minus_sin", "cos", found["Q"]))
+                    qua.save(found["I"], found["I_stream"])
+                    qua.save(found["Q"], found["Q_stream"])
 
             elif op[0] == "pulse_train":
                 _, element, repeat_count, gap_cycles = op
@@ -1221,16 +1595,26 @@ class Driver:
         and hardware timing validation still require QOP/simulator access.
         """
         self._require_stack()
-        if not any(op[0] in ("play", "pulse_train", "measure_adc", "count_adc", "capture_adc")
-                   for op in self.stack):
+        if not any(op[0] in ("play", "pulse_train", "measure_adc", "count_adc", "capture_adc",
+                             "mw_play", "mw_measure") for op in self.stack):
             raise RuntimeError("Queue at least one pulse or acquisition before building a program")
+        if self._open_loops:
+            raise RuntimeError("Close every loop with loop_end() first: open {}".format(self._open_loops))
         # Last line of defense before anything can reach hardware or the simulator.
         self._check_mw_safety(self.config)
+        for op in self.stack:
+            if op[0] == "mw_frequency":
+                self._check_mw_if(op[1], op[2] if op[3] is not None else [op[2]])
+            elif op[0] in ("mw_play", "mw_measure"):
+                scales = op[3] if op[4] is not None else [op[3]]
+                for scale in scales:
+                    self._scale(scale)
         qua = _qua()
         self._qua_streams = {}
         with qua.program() as sequence:
+            self._declare_mw(qua)
             self._emit_stack(qua)
-            if self._qua_streams:
+            if self._qua_streams or self._qua_mw:
                 with qua.stream_processing():
                     for label, (stream, channel) in self._qua_streams.items():
                         if channel:
@@ -1238,7 +1622,27 @@ class Driver:
                             selected.save(label)
                         else:
                             stream.save_all(label)
+                    self._mw_stream_processing(qua)
         return sequence
+
+    def _mw_stream_processing(self, qua):
+        """Shape each MW measurement's results: one value per iteration of its loops,
+        averaged over its averaging loop (see measure_mw)."""
+        for label, found in self._qua_mw.items():
+            spec = self._result_specs[label]
+            if "adc" in found:
+                stream = found["adc"].input1() if spec["input"] == 1 else found["adc"].input2()
+                (stream.average() if spec["averaging"] else stream).save(label)
+                continue
+            for part in ("I", "Q"):
+                stream = found[part + "_stream"]
+                if spec["averaging"] == "inner":
+                    stream = stream.buffer(spec["n_avg"]).map(qua.FUNCTIONS.average())
+                for length in reversed(spec["shape"]):
+                    stream = stream.buffer(length)
+                if spec["averaging"] == "outer":
+                    stream = stream.average()
+                stream.save("{}__{}".format(label, part))
 
     def _get_qmm(self):
         if self.dummy:
@@ -1252,35 +1656,64 @@ class Driver:
             )
         return self.qmm
 
-    def _simulate(self, sequence, duration=4000):
+    @staticmethod
+    def _loopback_connections(loopback, controller):
+        """[(out slot, out port, in slot, in port), ...] -> the simulator's 6-tuples."""
+        connections = []
+        for entry in loopback:
+            values = tuple(_integer(v, "loopback slot/port") for v in entry)
+            if len(values) != 4:
+                raise ValueError("Each loopback entry is (output slot, output port, input slot, input port)")
+            connections.append((controller, values[0], values[1], controller, values[2], values[3]))
+        return connections
+
+    def _simulate(self, sequence, duration=4000, loopback=None, loopback_latency_ns=None):
         """Return a simulator job; duration is ns, converted to 4 ns clock cycles.
 
         Uses QOP simulation through QMM; this is not an offline simulator.
         Does not open a hardware QM or plot/save files automatically.
+        loopback: [(output slot, output port, input slot, input port), ...] wires
+        outputs to inputs in the simulation (inputs are otherwise silent), with
+        loopback_latency_ns of delay (None: the SDK default).
         """
         duration = _duration_ns(duration)
         from qm import SimulationConfig
+        options = {}
+        if loopback:
+            from qm import LoopbackInterface
+            connections = self._loopback_connections(loopback, opx_cfg.default_controller)
+            latency = {} if loopback_latency_ns is None else {
+                "latency": _integer(loopback_latency_ns, "loopback_latency_ns", minimum=0)}
+            options["simulation_interface"] = LoopbackInterface(connections, noisePower=0.0, **latency)
         return self._get_qmm().simulate(
-            self.config, sequence, SimulationConfig(duration=duration // 4)
+            self.config, sequence, SimulationConfig(duration=duration // 4, **options)
         )
 
-    def execute(self, wait=True, timeout=None, *, simulate=False, duration=4000):
+    def execute(self, wait=True, timeout=None, *, simulate=False, duration=4000,
+                loopback=None, loopback_latency_ns=None):
         """Submit the finite stack and return a job; timeout is seconds.
 
         A hardware submission replaces this driver's previous QM (and stops any
         job still running in it). Other clients' QMs are not closed.
         The stack is consumed after successful submission, even if waiting fails.
         Simulation consumes the stack too, but does not replace a hardware QM.
+        loopback/loopback_latency_ns: simulation only, see _simulate.
         """
         if self.dummy:
             raise RuntimeError("dummy=True allows offline building only")
+        if loopback and not simulate:
+            raise ValueError("loopback applies to simulations only")
         sequence = self.build_program()
         with self._lock:
             if simulate:
-                job = self._simulate(sequence, duration=duration)
+                options = {k: v for k, v in (("loopback", loopback),
+                                             ("loopback_latency_ns", loopback_latency_ns)) if v is not None}
+                job = self._simulate(sequence, duration=duration, **options)
             else:
                 job = self._run_on_hardware(sequence)
             self.job = job
+            self._job_simulated = bool(simulate)
+            self._last_program = (sequence, deepcopy(self.config))
             self._result_job = job
             self._last_result_specs = deepcopy(self._result_specs)
             self._cached_results = self._cached_for = None
@@ -1395,6 +1828,32 @@ class Driver:
         """Who holds which module, across every session sharing this lock."""
         return self._module_lock.usage()
 
+    def halt(self):
+        """Stop this session's hardware job now, if it is still running; return True
+        if one was stopped. Its QM and the results it saved so far are kept."""
+        with self._lock:
+            job = self._hw_job
+            if job is None or job.get_status() in _FINISHED_JOB_STATES:
+                return False
+            job.halt()
+            return True
+
+    def get_program_text(self):
+        """The last submitted QUA program as Python text (qm.generate_qua_script)."""
+        with self._lock:
+            if self._last_program is None:
+                raise RuntimeError("Nothing has been submitted yet")
+            sequence, config = self._last_program
+        from qm import QuantumMachinesManager, generate_qua_script
+        try:
+            return generate_qua_script(sequence, config)
+        except Exception as exc:
+            if type(exc).__name__ != "CapabilitiesNotInitializedError":
+                raise
+            # No server connection was made in this process: use default capabilities.
+            QuantumMachinesManager.set_capabilities_offline()
+            return generate_qua_script(sequence, config)
+
     def close(self):
         """Close only this driver's QM and manager connection; stop its jobs.
 
@@ -1415,6 +1874,7 @@ class Driver:
                 self.job = None
                 self._hw_job = None
                 self._result_job = None
+                self._job_simulated = False
                 self._last_result_specs = {}
                 self._cached_results = self._cached_for = None
                 self._capture_readers = {}

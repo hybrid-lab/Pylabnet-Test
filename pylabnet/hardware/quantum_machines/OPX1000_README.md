@@ -41,9 +41,10 @@ Other clients' QMs are not closed; trim the default 16 ports when sharing.
 
 QOP runs on the controller; qm-qua is the PC package. Check compatibility first.
 Current qm-qua 1.4.1 needs Python 3.10-3.14. The repo venv has 1.2.2/Python 3.8;
-its dependencies are unchanged. LF acquisition and a dedicated finite pulse-train
-operation are available. General loops, digital output and MW output are not
-implemented. Validate QOP simulation before hardware execution.
+its dependencies are unchanged. LF acquisition, a dedicated finite pulse-train
+operation, MW output and MW readout with counted loops are available (see "MW
+readout, loops and sweeps"). Digital output is not implemented. Validate QOP
+simulation before hardware execution.
 
 Run offline checks from the pylabnet package directory:
 `python -B -m unittest discover -s hardware/quantum_machines/tests -v`
@@ -94,8 +95,8 @@ def experiment(**kwargs):
 
 This illustrates client access; a complete DataTaker script also needs
 INIT_DICT and define_dataset(), and may plot the returned simulated waveform.
-Existing spectroscopy scripts still require general loops/demodulated readout,
-which are not implemented by these verification methods.
+For MW spectroscopy (loops, swept frequencies and amplitudes, demodulated
+readout), see "MW readout, loops and sweeps".
 
 Client methods: build_stack(), create_new_ao_elem(), set_ao_voltage(), delay(),
 align(), execute(), get_config(), get_status(), get_simulated_samples(), close().
@@ -206,3 +207,71 @@ References:
 - [Time tagging](https://docs.quantum-machines.co/latest/docs/Guides/features/#time-tagging)
 - [Operation timestamps](https://docs.quantum-machines.co/latest/docs/Guides/features/#timestamp-stream)
 - [LF input specifications](https://docs.quantum-machines.co/latest/docs/Hardware/OPX1000_hardware/#lf-fem)
+
+## MW readout, loops and sweeps
+
+Written for the X-band spectroscopy in atoms-circuits-scripts
+(atoms_circuits_lib/xband/opx_plan.py turns its plans into these calls), but
+general. Every MW port is checked against the allowlist mw_output_limits in
+OPX1000Config.py: every MW port not listed there is refused. It lists the
+X-band ports (slot 1 outputs 1 and 4); give each port a frequency window and
+max_power_dbm per (MW slot, output port). The
+window must hold upconverter - |IF| to upconverter + |IF| of every tone (both
+sidebands), for every swept IF. The simulator is checked the same way. A
+full_scale_power_dbm above a port's max_power_dbm is refused whatever the
+amplitude.
+
+- create_new_mw_readout_elem(mw_channel, ai_channel, fem_slot=..., band=...,
+  upconverter_frequency_hz=..., downconverter_frequency_hz=None (= the
+  upconverter), if_frequency_hz=0, full_scale_power_dbm=-11, fs_amplitude=0.1,
+  length=..., time_of_flight=28, gain_db=0, upconverter=1): an element with a
+  constant "readout" measurement pulse on MW output mw_channel, read on MW input
+  ai_channel (1 or 2) of the same FEM. time_of_flight is ns, >= 28 and a
+  multiple of 4; gain_db is 0..32. The input gets the output's band; input 1
+  also shares its band with output 1, and input 2 with output 8. Input settings
+  must agree within a stack. Like create_new_mw_elem, it returns the element name.
+- loop_start(count, label=None, average=False) ... loop_end(): a counted QUA
+  for loop. average=True makes it the averaging loop of the measurements inside
+  it: their results are averaged over it, not kept per iteration. It must be
+  the outermost or the innermost loop around them.
+- set_mw_frequency(element, if_frequency_hz, loop=None): set the IF now, or,
+  with a list and the label of an open loop, one IF per iteration of that loop
+  (a QUA array). Every value is checked against the band and the allowlist.
+- play_mw(element, amplitude_scale=1.0, loop=None): play the element's pulse
+  scaled by amp(); a list and a loop label scale per iteration. |scale| <= 1:
+  the pulse's own amplitude is the largest that is played.
+- measure_mw(element, label, amplitude_scale=1.0, loop=None, raw=False): play
+  the readout pulse and demodulate it (I and Q, QUA integer-weight units), or,
+  with raw=True, record the averaged ADC trace (raw only inside the averaging
+  loop). get_results()[label] holds "I" and "Q" as nested lists shaped by the
+  non-averaging loops around the measurement (outermost first), or "trace", a
+  list of complex samples (I + iQ at the IF, 1 GS/s).
+- execute(simulate=True, loopback=[(out slot, out port, in slot, in port)],
+  loopback_latency_ns=...): the simulator's inputs are silent unless a loopback
+  connects an output to them. Simulated MW results can be fetched with
+  get_results(); simulated LF acquisitions cannot.
+- halt(): stop this client's running hardware job now (its QM is kept).
+- get_program_text(): the last submitted program as QUA text, for records.
+
+A chunk longer than one pylabnet call (300 s): execute(wait=False), then poll
+get_status() until "Done" before get_results().
+
+```python
+opx.build_stack()
+ro = opx.create_new_mw_readout_elem(1, 2, fem_slot=1, band=2,
+    upconverter_frequency_hz=7.0e9, if_frequency_hz=140e6, fs_amplitude=0.05,
+    length=4000, time_of_flight=280)
+opx.loop_start(1000, label="avg", average=True)
+opx.loop_start(101, label="f")
+opx.set_mw_frequency(ro, [int(130e6 + 2e5 * k) for k in range(101)], loop="f")
+opx.measure_mw(ro, "s21")
+opx.delay(8000, [ro])
+opx.loop_end()
+opx.loop_end()
+opx.execute(simulate=True, duration=500000, loopback=[(1, 1, 1, 2)])
+iq = opx.get_results()["s21"]  # {"I": [101 values], "Q": [...], ...}
+```
+
+Not yet checked on hardware: the demodulated amplitude units on the MW-FEM
+(the X-band toolkit assumes the OPX+ 4096 / length_ns convention) and the
+time-of-flight minimum on another QOP version.
