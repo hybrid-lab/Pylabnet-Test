@@ -147,7 +147,13 @@ quantum machine.
 - The recorder polls every DataTaker client that has `get_sequence_record`, over its
   **own** connections (`type(client)(host=client._host, port=client._port)`), never the
   experiment's. Position ~20 Hz; records, events, monitor ~2-5 Hz.
-- It keeps, for the run: every distinct record (by id), all events, all monitor data.
+- It keeps, for the run: every distinct record (by id), all events (sorted by `t_pc`), and
+  the monitor data: the last 10 min at full rate plus the whole run averaged to 10 Hz,
+  so memory stays bounded on long runs. `monitor.npz` holds both.
+- Shots are decided once per poll round from ALL clients' answers together, never per
+  client (a card with no pattern or no counter says nothing about the others).
+- Writes and monitor data outside any shot (no sequence clock, no pattern, e.g.
+  `mot_coils.py`) are still shown, on a free-running time axis from the start of Run.
 - `save(folder)` writes `folder/sequence/`: `record_<id>.npz` per record
   (`np.savez_compressed`: each channel's `index`/`value`, plus `meta` = JSON of the
   rest), `events.json`, `monitor.npz` (`data`, `t_pc`, `channels`, `rate_hz`). Same
@@ -162,6 +168,9 @@ quantum machine.
   (`_AO`, `_TTL`, `_AI`, `_MONITOR_AI`) dropped and `_` -> space ("MOT_VCO_AO" ->
   "MOT VCO"). A line with no name shows as `device/line`. Scales from `CHANNEL_SCALES`,
   pairs from `COIL_MONITORS`. No module: raw names, volts.
+- `CHANNEL_SCALES` is `{(device, line): (units per V, unit)}` (line names repeat across
+  cards). A monitor trace is scaled with its OWN entry, `(NI_AI_DEVICE, ai)`, then drawn in
+  its setpoint's row, so both read in the same unit (A).
 - Run-folder scripts: `atoms_circuits_lib.display_slide.publish_display(ds, …)` calls
   `ds.sequence_recorder.save(folder)` (if the dataset has one) before it publishes.
 
