@@ -1,4 +1,5 @@
 {
+    "device_id": "DC205-20500999",
     "com_port": "COM4",
     "baud": 115200,
     "series_resistance_ohm": 1000,
