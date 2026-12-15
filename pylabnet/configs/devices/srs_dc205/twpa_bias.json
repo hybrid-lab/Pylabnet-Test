@@ -1,0 +1,6 @@
+{
+    "com_port": "COM4",
+    "baud": 115200,
+    "series_resistance_ohm": 1000,
+    "port": 15211
+}
