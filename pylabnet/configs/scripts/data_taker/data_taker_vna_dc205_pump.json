@@ -1,0 +1,20 @@
+{
+    "servers": [
+        {
+            "type": "keysight_pna",
+            "config": "n5245b"
+        },
+        {
+            "type": "srs_dc205",
+            "config": "twpa_bias"
+        },
+        {
+            "type": "signalcore_cw",
+            "config": "twpa_pump"
+        }
+    ],
+    "script": "C:\\Users\\User\\repos\\Pylabnet-Test\\pylabnet\\scripts\\data_center\\take_data.py",
+    "exp_path": "C:\\Users\\User\\repos\\atoms-circuits-scripts\\experiments",
+    "save_path": "C:\\Users\\User\\pylabnet_data",
+    "auto_save": false
+}
