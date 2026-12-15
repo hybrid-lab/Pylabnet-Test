@@ -43,6 +43,7 @@ import sys
 import traceback
 import re
 import os
+import subprocess
 import importlib.util
 from pylabnet.utils.logging import logger
 from pylabnet.utils.helper_methods import get_ip, parse_args, hide_console, create_server, load_config, load_script_config, load_device_config, launch_device_server
@@ -109,6 +110,10 @@ class Launcher:
         # Containers for clients that servers that this launcher creates / connects to
         self.clients = {}
 
+        # (module, port) of the device servers this launcher started itself; they are
+        # stopped when the script's window closes (servers it only connected to are not)
+        self.launched_servers = []
+
         # Script server
         self.script_server_port = None
         self.script_server = None
@@ -122,7 +127,39 @@ class Launcher:
         if not ('script_server' in self.config_dict and self.config_dict['script_server'] == 'False'):
             self._launch_script_server()
         hide_console()
-        self._launch_scripts()
+        try:
+            # Blocks until the script's window is closed
+            self._launch_scripts()
+        finally:
+            self._stop_launched_servers()
+
+    def _stop_launched_servers(self):
+        """Stop the device servers this launcher started, once its script's window has closed.
+
+        Without this they keep running, hidden, and hold their ports and devices (the next
+        launch then fails with "Only one usage of each socket address"). Only servers this
+        launcher started are stopped, found by their port and checked to be a pylabnet
+        server on that port. Set "keep_servers_on_close": "True" in the script config to
+        leave them running.
+        """
+        if not self.launched_servers:
+            return
+        if str(self.config_dict.get('keep_servers_on_close', 'False')) == 'True':
+            self.logger.info('keep_servers_on_close is set: leaving the device servers running')
+            return
+        for module, port in self.launched_servers:
+            # PowerShell: the process listening on the port, only if it runs pylabnet_server.py
+            # with this port; then its whole process tree is ended
+            ps = (f"$c = Get-NetTCPConnection -State Listen -LocalPort {int(port)} -ErrorAction SilentlyContinue | "
+                  f"Select-Object -First 1; if ($c) {{ $p = Get-CimInstance Win32_Process -Filter \"ProcessId=$($c.OwningProcess)\"; "
+                  f"if ($p.CommandLine -like '*pylabnet_server.py*' -and $p.CommandLine -like '*--serverport {int(port)} *') "
+                  f"{{ taskkill /PID $p.ProcessId /T /F | Out-Null; 'stopped' }} else {{ 'not a pylabnet server' }} }} else {{ 'no listener' }}")
+            try:
+                out = subprocess.run(['powershell', '-NoProfile', '-Command', ps], capture_output=True,
+                                     text=True, timeout=30).stdout.strip()
+                self.logger.info(f'{module} server on port {port}: {out}')
+            except Exception as e:
+                self.logger.warn(f'Could not stop the {module} server on port {port}: {e}')
 
     def _connect_to_logger(self):
         """ Connects to the LogServer"""
@@ -343,6 +380,7 @@ class Launcher:
                     debug=self.server_debug,
                     logger=self.logger
                 )
+                self.launched_servers.append((module, port))
 
                 tries = 0
                 while tries < NUM_TRIES:
@@ -402,6 +440,7 @@ class Launcher:
                     debug=self.server_debug,
                     logger=self.logger
                 )
+                self.launched_servers.append((module, port))
 
                 tries = 0
                 while tries < NUM_TRIES:
