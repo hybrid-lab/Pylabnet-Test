@@ -122,15 +122,16 @@ class Launcher:
     def launch(self):
         """ Launches/connects to required servers and runs the script """
 
-        if "servers" in self.config_dict:
-            self._launch_servers()
-        if not ('script_server' in self.config_dict and self.config_dict['script_server'] == 'False'):
-            self._launch_script_server()
-        hide_console()
         try:
+            if "servers" in self.config_dict:
+                self._launch_servers()
+            if not ('script_server' in self.config_dict and self.config_dict['script_server'] == 'False'):
+                self._launch_script_server()
+            hide_console()
             # Blocks until the script's window is closed
             self._launch_scripts()
         finally:
+            # Also after an error while starting: no orphaned servers holding ports and devices
             self._stop_launched_servers()
 
     def _stop_launched_servers(self):
