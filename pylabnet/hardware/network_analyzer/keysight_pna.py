@@ -188,6 +188,63 @@ class Driver:
         self.log.info(f'Sweep set up: {settings}')
         return settings
 
+    def configure_cw(self, freq_hz, n_points, power_dbm, ifbw_hz, sparams):
+        """Set up CW (single-frequency) measurement: the analyzer sits at `freq_hz` and one
+        start_sweep() takes `n_points` readings in time at that frequency, so read_data()
+        returns n_points complex values of each S-parameter (average them for one number).
+        The channel is left on hold; configure_sweep() puts it back to a frequency sweep.
+
+        :param freq_hz: (float) the CW frequency, Hz
+        :param n_points: (int) readings per start_sweep()
+        :param power_dbm: (float) source power at every port, dBm
+        :param ifbw_hz: (float) IF bandwidth, Hz (each reading takes about 1 / IF bandwidth)
+        :param sparams: list of S-parameters, e.g. ['S21']
+        :return: dict of the settings as the analyzer reports them
+        """
+        ch = self.channel
+        freq_hz, power_dbm, ifbw_hz, n_points = float(freq_hz), float(power_dbm), float(ifbw_hz), int(n_points)
+        sparams = [s.upper() for s in sparams]
+        if not self.f_min <= freq_hz <= self.f_max:
+            raise ValueError(f'Frequency must be {self.f_min:g} to {self.f_max:g} Hz, not {freq_hz:g} Hz')
+        if not 1 <= n_points <= 100001:
+            raise ValueError(f'Number of points must be 1 to 100001, not {n_points}')
+        p_min = float(self.device.query(f'SOUR{ch}:POW1? MIN'))
+        p_max = float(self.device.query(f'SOUR{ch}:POW1? MAX'))
+        if not p_min <= power_dbm <= p_max:
+            raise ValueError(f'Power must be {p_min:g} to {p_max:g} dBm, not {power_dbm:g} dBm')
+        valid = {f'S{i}{j}' for i in range(1, self.n_ports + 1) for j in range(1, self.n_ports + 1)}
+        if not sparams or [s for s in sparams if s not in valid]:
+            raise ValueError(f'Choose S-parameters from {sorted(valid)}, not {sparams}')
+
+        self.device.write(f'SENS{ch}:SWE:MODE HOLD')
+        self.device.write(f'SENS{ch}:SWE:TYPE CW')
+        self.device.write(f'SENS{ch}:FREQ:CW {freq_hz}')
+        self.device.write(f'SENS{ch}:SWE:POIN {n_points}')
+        self.device.write(f'SENS{ch}:BWID {ifbw_hz}')
+        self.device.write(f'SOUR{ch}:POW:COUP ON')
+        self.device.write(f'SOUR{ch}:POW1 {power_dbm}')
+        # The readings are averaged by the caller, not by the analyzer
+        self.n_average = 1
+        self.device.write(f'SENS{ch}:AVER:STAT OFF')
+        self.device.write('TRIG:SOUR IMM')
+        if not self._have_measurements(sparams):
+            self._make_measurements(sparams)
+        self.device.query('*OPC?')
+        errors = self.get_errors()
+        if errors:
+            self.log.warn(f'Analyzer errors during CW setup: {errors}')
+        settings = dict(
+            freq_hz=float(self.device.query(f'SENS{ch}:FREQ:CW?')),
+            n_points=int(self.device.query(f'SENS{ch}:SWE:POIN?')),
+            power_dbm=float(self.device.query(f'SOUR{ch}:POW1?')),
+            ifbw_hz=float(self.device.query(f'SENS{ch}:BWID?')),
+            sparams=sparams,
+            sweep_time_s=self.get_sweep_time(),
+            errors=errors,
+        )
+        self.log.info(f'CW set up: {settings}')
+        return settings
+
     def _have_measurements(self, sparams):
         """True if the channel's measurements are exactly ours for `sparams`, in order
         (then they are kept, with their numbers in self.mnums)."""

@@ -26,6 +26,10 @@ class Service(ServiceBase):
         return pickle.dumps(self._module.configure_sweep(start_hz, stop_hz, n_points, power_dbm, ifbw_hz,
                                                          n_average, sparams))
 
+    def exposed_configure_cw(self, freq_hz, n_points, power_dbm, ifbw_hz, sparams_pickle):
+        sparams = pickle.loads(sparams_pickle)
+        return pickle.dumps(self._module.configure_cw(freq_hz, n_points, power_dbm, ifbw_hz, sparams))
+
     def exposed_rf_on(self):
         return self._module.rf_on()
 
@@ -73,6 +77,12 @@ class Client(ClientBase):
         return pickle.loads(self._service.exposed_configure_sweep(
             float(start_hz), float(stop_hz), int(n_points), float(power_dbm), float(ifbw_hz), int(n_average),
             pickle.dumps(list(sparams))))
+
+    def configure_cw(self, freq_hz, n_points, power_dbm, ifbw_hz, sparams):
+        """Set the analyzer to one fixed frequency (CW): each start_sweep() then takes n_points
+        readings in time there, and read_data() returns them. Returns the settings used."""
+        return pickle.loads(self._service.exposed_configure_cw(
+            float(freq_hz), int(n_points), float(power_dbm), float(ifbw_hz), pickle.dumps(list(sparams))))
 
     def rf_on(self):
         """Switch the analyzer's RF power on; True if it is on afterwards."""

@@ -1,0 +1,8 @@
+{
+    "device_id": "SignalCore-5531A-10004EAF",
+    "module": "5531A",
+    "serial": "10004EAF",
+    "signal_core_path": "C:\\Users\\User\\repos\\signal-core",
+    "max_power_dbm": 15,
+    "port": 15213
+}
