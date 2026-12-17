@@ -98,9 +98,12 @@ class RecorderTests(unittest.TestCase):
         snap = recorder.snapshot()
         # Three shots so far; the recorder keeps only the two it draws
         self.assertEqual([s.index for s in recorder._shots], [1, 2])
-        # Only the newest two shots are drawn; each write lands 0.2 s into its shot
-        self.assertEqual([e[0] for e in snap['events']], [1])
-        self.assertAlmostEqual(snap['events'][0][1], 0.2, delta=0.03)
+        # Only the newest two shots are drawn; each write lands 0.2 s into its shot, and the
+        # row starts at t = 0 from the value before the shot (the previous shot's write)
+        self.assertEqual([e[0] for e in snap['events']], [1, 1])
+        self.assertEqual([e[4] for e in snap['events']], [1.0, 2.0])
+        self.assertEqual(snap['events'][0][1], 0.0)
+        self.assertAlmostEqual(snap['events'][1][1], 0.2, delta=0.03)
         self.assertEqual([s['index'] for s in snap['shots']], [1, 2])
         indexes = [seg[0] for seg in snap['monitor']['segments']]
         self.assertEqual(indexes, [1, 2])
@@ -377,6 +380,27 @@ class ViewerTests(unittest.TestCase):
         viewer.update_view()
         self.assertGreater(len(viewer.curves[('ao4', 'prev')].getData()[0]), 0)
         self.assertIsNone(viewer.curves[('ao4', 'now')].getData()[0])
+        viewer.close()
+
+    def test_line_switched_on_in_the_shot_starts_from_its_old_value(self):
+        # AOMs off before the sequence clock starts, on 0.2 s into the shot, off at its end:
+        # the row shows low, the rising edge, and the falling edge
+        recorder, ni, clock = make_recorder()
+        ni.write('dio1', 0)
+        advance(recorder, clock, 0.2)
+        ni.start_counter()
+        advance(recorder, clock, 0.2)
+        ni.write('dio1', 1)
+        advance(recorder, clock, 1.0)
+        ni.write('dio1', 0)
+        advance(recorder, clock, 0.1)
+        viewer = SequenceViewer(recorder)
+        viewer.update_view()
+        x, y = viewer.curves[('dio1', 'now')].getData()
+        self.assertAlmostEqual(float(x[0]), 0.0, delta=0.03)
+        self.assertEqual(float(y[0]), 0.0)
+        self.assertEqual(float(y.max()), 1.0)
+        self.assertEqual(float(y[-1]), 0.0)
         viewer.close()
 
     def test_large_pattern_is_responsive(self):

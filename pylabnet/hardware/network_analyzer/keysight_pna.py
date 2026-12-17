@@ -249,6 +249,22 @@ class Driver:
     # Measuring
     # ---------------------------------------------------------------------------------
 
+    def rf_on(self):
+        """Switch the analyzer's RF power ON (global RF output, port source power mode AUTO).
+        Returns True if the RF power is on afterwards."""
+        ch = self.channel
+        self.device.write('OUTP ON')
+        for port in range(1, self.n_ports + 1):
+            self.device.write(f'SOUR{ch}:POW{port}:MODE AUTO')
+        self.device.query('*OPC?')
+        on = self.is_rf_on()
+        self.log.info(f'RF power {"ON" if on else "still OFF"}')
+        return on
+
+    def is_rf_on(self):
+        """bool: the analyzer's global RF power is on."""
+        return self.device.query('OUTP?').strip() in ('1', 'ON')
+
     def start_sweep(self):
         """Start the averaged measurement: n_average sweeps (each in both directions if
         an S-parameter needs it), then the channel holds. Returns at once; poll

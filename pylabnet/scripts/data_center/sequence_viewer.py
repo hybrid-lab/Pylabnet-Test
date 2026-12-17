@@ -488,6 +488,21 @@ class SequenceRecorder(QtCore.QThread):
                     break
             events.reverse()
 
+            # A row starts from the value it had before the shot (the last write before it),
+            # not from its first write in the shot: a line switched on during the shot then
+            # shows its rising edge instead of a trace that begins high
+            first = {}
+            for index, t, device, line, value in events:
+                first.setdefault((index, device, line), t)
+            for (index, device, line), t in first.items():
+                if t > 0.0:
+                    before = next((e['value'] for e in reversed(self._events)
+                                   if e['device'] == device and e['channel'] == line
+                                   and e['t_pc'] < starts[index]), None)
+                    if before is not None:
+                        events.append((index, 0.0, device, line, before))
+            events.sort(key=lambda e: (e[0], e[1]))
+
             monitor = None
             if self._monitor is not None:
                 segments = []

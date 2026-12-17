@@ -26,6 +26,12 @@ class Service(ServiceBase):
         return pickle.dumps(self._module.configure_sweep(start_hz, stop_hz, n_points, power_dbm, ifbw_hz,
                                                          n_average, sparams))
 
+    def exposed_rf_on(self):
+        return self._module.rf_on()
+
+    def exposed_is_rf_on(self):
+        return self._module.is_rf_on()
+
     def exposed_start_sweep(self):
         return self._module.start_sweep()
 
@@ -67,6 +73,13 @@ class Client(ClientBase):
         return pickle.loads(self._service.exposed_configure_sweep(
             float(start_hz), float(stop_hz), int(n_points), float(power_dbm), float(ifbw_hz), int(n_average),
             pickle.dumps(list(sparams))))
+
+    def rf_on(self):
+        """Switch the analyzer's RF power on; True if it is on afterwards."""
+        return self._service.exposed_rf_on()
+
+    def is_rf_on(self):
+        return self._service.exposed_is_rf_on()
 
     def start_sweep(self):
         """Start the averaged sweeps; returns at once (poll sweep_done())."""
