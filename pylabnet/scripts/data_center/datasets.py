@@ -1829,23 +1829,29 @@ class ImageGrid(Dataset):
             roi = self.rois.get(name)
             return None if roi is None else {k: roi[k] for k in ('row', 'col', 'size', 'version')}
 
-    def set_pick(self, name, x):
+    def set_pick(self, name, x, span=None):
         """Put a vertical line at `x` on line-plot panel `name` for the user to pick a position:
-        click anywhere on the plot (or drag the line) and the line goes there. Safe to call from
-        the experiment thread; it is drawn once the panel exists.
+        click anywhere on the plot (or drag the line) and the line goes there. With `span`, a
+        shaded range of that width, centred on `x`, is drawn too: drag its edges to change it, drag
+        its body to move it; a click moves it along with the line, keeping its width. Safe to call
+        from the experiment thread; it is drawn once the panel exists.
 
         :param x: (float) position, in the units of the panel's x axis
+        :param span: (float) width of the range, in the same units, or None for no range
         """
         with self._lock:
             old = self.picks.get(name, {}).get('version', -1)
-            self.picks[name] = dict(x=float(x), version=old + 1, drawn=False)
+            self.picks[name] = dict(x=float(x), version=old + 1, drawn=False,
+                                    lo=None if span is None else float(x) - span / 2,
+                                    hi=None if span is None else float(x) + span / 2)
 
     def get_pick(self, name):
-        """The picked position on panel `name` as dict(x, version), or None. The version goes up
-        every time the user clicks or drags (and when the script calls set_pick)."""
+        """The pick on panel `name` as dict(x, lo, hi, version), or None (lo, hi: the range, None
+        without one). The version goes up every time the user clicks or drags (and when the script
+        calls set_pick)."""
         with self._lock:
             pick = self.picks.get(name)
-            return None if pick is None else dict(x=pick['x'], version=pick['version'])
+            return None if pick is None else {k: pick[k] for k in ('x', 'lo', 'hi', 'version')}
 
     def set_action(self, name, text):
         """Show a button labelled `text` below the panels (made on first use). Safe to call from
@@ -1860,26 +1866,49 @@ class ImageGrid(Dataset):
             return self.actions.get(name, {}).get('count', 0)
 
     def _draw_pick(self, name):
-        """GUI thread: draw or move the pick line of curve panel `name`."""
+        """GUI thread: draw or move the pick line (and range) of curve panel `name`."""
         plot = self.plots[name]['plot']
         with self._lock:
             pick = self.picks[name]
-            x = pick['x']
-        if name in self._pick_items:
-            self._pick_items[name].setValue(x)
-        else:
+            x, lo, hi = pick['x'], pick['lo'], pick['hi']
+        items = self._pick_items.get(name)
+        if items is None:
+            region = None
+            if lo is not None:
+                region = pg.LinearRegionItem((lo, hi), movable=True,
+                                             brush=pg.mkBrush(0, 200, 0, 30), pen=pg.mkPen('g', width=1))
+                plot.addItem(region)
+                region.sigRegionChangeFinished.connect(lambda r, n=name: self._pick_range_moved(n, r))
             line = pg.InfiniteLine(pos=x, angle=90, movable=True, pen=pg.mkPen('g', width=2, style=QtCore.Qt.DashLine))
             plot.addItem(line)
             line.sigPositionChangeFinished.connect(lambda l, n=name: self._pick_moved(n, l.value()))
             plot.scene().sigMouseClicked.connect(lambda ev, n=name: self._pick_clicked(n, ev))
-            self._pick_items[name] = line
+            items = self._pick_items[name] = dict(line=line, region=region)
+        else:
+            items['line'].setValue(x)
+            if items['region'] is not None and lo is not None:
+                items['region'].setRegion((lo, hi))
         with self._lock:
             pick['drawn'] = True
 
-    def _pick_moved(self, name, x):
+    def _pick_moved(self, name, x, move_range=False):
+        """The line moved to x (dragged or clicked); a click also carries the range along."""
         with self._lock:
             pick = self.picks[name]
+            if move_range and pick['lo'] is not None:
+                half = (pick['hi'] - pick['lo']) / 2
+                pick.update(lo=float(x) - half, hi=float(x) + half)
             pick.update(x=float(x), version=pick['version'] + 1, drawn=True)
+            lo, hi = pick['lo'], pick['hi']
+        region = self._pick_items[name]['region']
+        if move_range and region is not None:
+            region.setRegion((lo, hi))
+
+    def _pick_range_moved(self, name, region):
+        lo, hi = region.getRegion()
+        with self._lock:
+            pick = self.picks[name]
+            pick.update(lo=float(lo), hi=float(hi), version=pick['version'] + 1, drawn=True)
 
     def _pick_clicked(self, name, event):
         """A left click on the plot moves the pick line there (a drag is not a click)."""
@@ -1889,8 +1918,8 @@ class ImageGrid(Dataset):
         if not plot.sceneBoundingRect().contains(event.scenePos()):
             return
         x = plot.vb.mapSceneToView(event.scenePos()).x()
-        self._pick_items[name].setValue(x)
-        self._pick_moved(name, x)
+        self._pick_items[name]['line'].setValue(x)
+        self._pick_moved(name, x, move_range=True)
 
     def _draw_action(self, name):
         """GUI thread: make or relabel the button."""
