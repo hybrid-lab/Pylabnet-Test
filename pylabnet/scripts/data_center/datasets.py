@@ -1736,6 +1736,10 @@ class ImageGrid(Dataset):
         self._pending_curves = []
         self.rois = {}          # panel name -> current square: dict(row, col, size, version)
         self._roi_items = {}    # panel name -> the pyqtgraph ROI drawn on it
+        self.picks = {}         # curve panel name -> dict(x, version, drawn): the line the user picks with
+        self._pick_items = {}   # curve panel name -> the pyqtgraph line drawn on it
+        self.actions = {}       # button name -> dict(text, count, drawn)
+        self._action_items = {} # button name -> its QPushButton
         self.linecuts = {}      # line-cut name -> dict(images, lines_on, options, col)
         self._linecut_items = {}    # line-cut name -> its plot, curves and lines
         self._moving_lines = False
@@ -1824,6 +1828,87 @@ class ImageGrid(Dataset):
         with self._lock:
             roi = self.rois.get(name)
             return None if roi is None else {k: roi[k] for k in ('row', 'col', 'size', 'version')}
+
+    def set_pick(self, name, x):
+        """Put a vertical line at `x` on line-plot panel `name` for the user to pick a position:
+        click anywhere on the plot (or drag the line) and the line goes there. Safe to call from
+        the experiment thread; it is drawn once the panel exists.
+
+        :param x: (float) position, in the units of the panel's x axis
+        """
+        with self._lock:
+            old = self.picks.get(name, {}).get('version', -1)
+            self.picks[name] = dict(x=float(x), version=old + 1, drawn=False)
+
+    def get_pick(self, name):
+        """The picked position on panel `name` as dict(x, version), or None. The version goes up
+        every time the user clicks or drags (and when the script calls set_pick)."""
+        with self._lock:
+            pick = self.picks.get(name)
+            return None if pick is None else dict(x=pick['x'], version=pick['version'])
+
+    def set_action(self, name, text):
+        """Show a button labelled `text` below the panels (made on first use). Safe to call from
+        the experiment thread. get_action(name) counts the presses."""
+        with self._lock:
+            old = self.actions.get(name, {}).get('count', 0)
+            self.actions[name] = dict(text=str(text), count=old, drawn=False)
+
+    def get_action(self, name):
+        """How many times button `name` has been pressed (0 if it does not exist)."""
+        with self._lock:
+            return self.actions.get(name, {}).get('count', 0)
+
+    def _draw_pick(self, name):
+        """GUI thread: draw or move the pick line of curve panel `name`."""
+        plot = self.plots[name]['plot']
+        with self._lock:
+            pick = self.picks[name]
+            x = pick['x']
+        if name in self._pick_items:
+            self._pick_items[name].setValue(x)
+        else:
+            line = pg.InfiniteLine(pos=x, angle=90, movable=True, pen=pg.mkPen('g', width=2, style=QtCore.Qt.DashLine))
+            plot.addItem(line)
+            line.sigPositionChangeFinished.connect(lambda l, n=name: self._pick_moved(n, l.value()))
+            plot.scene().sigMouseClicked.connect(lambda ev, n=name: self._pick_clicked(n, ev))
+            self._pick_items[name] = line
+        with self._lock:
+            pick['drawn'] = True
+
+    def _pick_moved(self, name, x):
+        with self._lock:
+            pick = self.picks[name]
+            pick.update(x=float(x), version=pick['version'] + 1, drawn=True)
+
+    def _pick_clicked(self, name, event):
+        """A left click on the plot moves the pick line there (a drag is not a click)."""
+        plot = self.plots[name]['plot']
+        if event.button() != QtCore.Qt.LeftButton or event.double():
+            return
+        if not plot.sceneBoundingRect().contains(event.scenePos()):
+            return
+        x = plot.vb.mapSceneToView(event.scenePos()).x()
+        self._pick_items[name].setValue(x)
+        self._pick_moved(name, x)
+
+    def _draw_action(self, name):
+        """GUI thread: make or relabel the button."""
+        with self._lock:
+            action = self.actions[name]
+            text = action['text']
+            action['drawn'] = True
+        if name in self._action_items:
+            self._action_items[name].setText(text)
+        else:
+            button = QtWidgets.QPushButton(text)
+            button.clicked.connect(lambda _=False, n=name: self._action_pressed(n))
+            self._add_control(button, 3)
+            self._action_items[name] = button
+
+    def _action_pressed(self, name):
+        with self._lock:
+            self.actions[name]['count'] += 1
 
     def set_linecut(self, name, images, title=None, lines_on=(), row=0, col=None, rowspan=1, width=1,
                     height=None):
@@ -2203,6 +2288,15 @@ class ImageGrid(Dataset):
                 self.plots[name]['fit'].clear()
             else:
                 self.plots[name]['fit'].setData(*fit)
+
+        # Pick lines and buttons set by the script, on panels that exist now
+        with self._lock:
+            picks = [n for n, pk in self.picks.items() if not pk['drawn'] and n in self.plots]
+            actions = [n for n, a in self.actions.items() if not a['drawn']]
+        for name in picks:
+            self._draw_pick(name)
+        for name in actions:
+            self._draw_action(name)
 
     def clear_data(self):
         with self._lock:
