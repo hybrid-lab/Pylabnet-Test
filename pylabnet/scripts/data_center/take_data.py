@@ -27,6 +27,12 @@ REFRESH_RATE = 150   # refresh rate in ms, try increasing if GUI lags
 PREVIEW_CHECK_MS = 100       # how often a preview looks whether its shot is over
 PREVIEW_TIMEOUT_S = 180.0    # a preview still running after this long is stopped, with a warning
 PREVIEW_GRACE_S = 10.0       # a script that has not stopped this long after being asked loses its simulated hardware
+# A script can switch the sequence viewer off with a setting of this name in its INIT_DICT
+# (0 = off: no recording, no window); scripts without it keep the viewer on
+SEQUENCE_VIEWER_SETTING = 'sequence_viewer'
+# A script can also switch it off for good, with no row to change, by setting this
+# module-level name to False (e.g. a manual control panel, which plays no sequence)
+SEQUENCE_VIEWER_FLAG = 'SEQUENCE_VIEWER'
 
 
 class DataTaker:
@@ -372,11 +378,34 @@ class DataTaker:
             self.log.error(f'Sequence recorder not available: {type(e).__name__}: {e}')
         self.dataset.sequence_recorder = self.sequence_recorder
 
+    def sequence_viewer_wanted(self):
+        """ False if the script sets SEQUENCE_VIEWER = False, or its INIT_DICT has a
+        SEQUENCE_VIEWER_SETTING row set to 0 """
+        if getattr(getattr(self, 'module', None), SEQUENCE_VIEWER_FLAG, True) is False:
+            return False
+        inputs = getattr(self.dataset, '_input_dict', None) or {}
+        if SEQUENCE_VIEWER_SETTING not in inputs:
+            return True
+        try:
+            return float(self.dataset.get_input_parameter(SEQUENCE_VIEWER_SETTING)) != 0
+        except Exception:
+            return True
+
     def start_sequence_recorder(self):
-        """ Starts recording and opens the viewer when any client supports it """
+        """ Starts recording and opens the viewer when any client supports it, unless the
+        script's sequence viewer setting is 0 """
         recorder = self.sequence_recorder
         if recorder is None or not recorder.supported:
             return
+        if not self.sequence_viewer_wanted():
+            # Off for this run: nothing is polled, nothing is saved, and a viewer still open
+            # from an earlier run is closed so it can't be mistaken for this one
+            self.dataset.sequence_recorder = None
+            if self.sequence_viewer is not None and self.sequence_viewer.isVisible():
+                self.sequence_viewer.close()
+            self.log.info('Sequence viewer off (the script\'s "Sequence viewer" setting is 0)')
+            return
+        self.dataset.sequence_recorder = recorder
         recorder.start()
         if self.sequence_viewer is None or not self.sequence_viewer.isVisible():
             # A new window keeps the plan of the one closed (spec section 9)
@@ -615,8 +644,8 @@ class DataTaker:
 
     def save_sequence(self, filename, directory, unique_id):
         """ Saves the recorded sequence in a folder of its own next to this save's files """
-        if self.sequence_recorder is None:
-            return
+        if self.sequence_recorder is None or getattr(self.dataset, 'sequence_recorder', None) is None:
+            return    # no recorder, or the viewer was off for this run
         try:
             self.sequence_recorder.save(get_dated_subdirectory_filepath(directory, f'{filename}_{unique_id}'))
         except Exception as e:

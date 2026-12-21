@@ -9,6 +9,7 @@ fake clients. """
 import importlib
 import json
 import os
+import re
 import threading
 import time
 import warnings
@@ -33,6 +34,7 @@ MONITOR_RECENT_S = 600.0   # monitor history the recorder keeps at full rate
 MONITOR_AVERAGED_HZ = 10.0     # rate the whole run's monitor history is averaged to
 REFRESH_MS = 100           # viewer redraw period
 SUFFIXES = ('_MONITOR_AI', '_AO', '_TTL', '_AI')    # dropped from constant names to make labels
+LINE_NAME = re.compile(r'(ao|ai|dio)\d+$')     # values of the channels module that are NI lines
 
 
 class ChannelInfo:
@@ -82,6 +84,22 @@ class ChannelInfo:
             if line == monitor_line or line.rsplit('/', 1)[-1] == monitor_line:
                 return setpoint
         return monitor_line
+
+    def listed(self):
+        """ Every line the channels module defines, as [(row key, label)]: analog first, then
+        digital, each by label. Monitor lines are left out: they draw in their setpoint's row. """
+        monitors = {line.rsplit('/', 1)[-1] for line in self.coil_monitors.values()}
+        rows = {}
+        for value, constant in self._constant_of.items():
+            if LINE_NAME.match(value) and value not in monitors and not constant.endswith('_MONITOR_AI'):
+                rows[value] = self.label(value)
+        return sorted(rows.items(), key=lambda kv: (is_digital(kv[0]), kv[1]))
+
+    def row_meta(self, key, label):
+        """ (label, unit, digital) of a channel's row, for one that has no data to take it from """
+        digital = is_digital(key)
+        unit = next((u for (_, line), (_, u) in self.scales.items() if line == key), '') if not digital else ''
+        return label, unit or ('' if digital else 'V'), digital
 
     def label(self, key):
         """ 'MOT_VCO_AO' -> 'MOT VCO'; lines without a name keep their raw name """
@@ -621,6 +639,15 @@ class SequenceViewer(QtWidgets.QMainWindow):
         self.show_plan.setToolTip('Draw the last preview (dashed) under what runs now')
         self.show_plan.toggled.connect(lambda _: self.set_plan(self.plan))
         self.plan = {}           # row key -> ((label, unit, digital), (x, y))
+        self.hidden = set()      # row keys switched off in the Channels menu (kept across recorders)
+        self.channel_actions = {}
+        self.channels_menu = QtWidgets.QMenu('Channels', self)
+        button = QtWidgets.QToolButton()
+        button.setText('Channels')
+        button.setToolTip('Choose which channels are drawn')
+        button.setPopupMode(QtWidgets.QToolButton.InstantPopup)
+        button.setMenu(self.channels_menu)
+        self.addToolBar('Channels').addWidget(button)
         self.set_plan(plan)
         self.set_recorder(recorder)
         self.timer = QtCore.QTimer(self)
@@ -632,8 +659,40 @@ class SequenceViewer(QtWidgets.QMainWindow):
         an open window must follow it (with its channels module) """
         self.recorder = recorder
         self.info = recorder.channels
+        self._build_channels_menu()
         self._stairs = {}        # (record id, line) -> (x, y): pattern curves are built once
         self._keys = None        # rows are rebuilt at the next redraw
+
+    # -- the Channels menu: one check box per line the channels module defines
+
+    def _build_channels_menu(self):
+        """ Rebuilt with each recorder, since its channels module may differ. The boxes are
+        widgets in the menu, so it stays open while several are clicked. """
+        self.channels_menu.clear()
+        self.channel_actions = {}
+        for text, shown in (('Show all', True), ('Hide all', False)):
+            action = self.channels_menu.addAction(text)
+            action.triggered.connect(lambda _=False, shown=shown: self.set_all_channels(shown))
+        self.channels_menu.addSeparator()
+        entries = self.info.listed() + [(self.OPX_KEY, 'OPX')]
+        for key, label in entries:
+            box = QtWidgets.QCheckBox(f'{label}  ({key})' if key != self.OPX_KEY else label)
+            box.setChecked(key not in self.hidden)
+            box.toggled.connect(lambda on, key=key: self.set_channel_shown(key, on))
+            box.setStyleSheet('QCheckBox { padding: 2px 10px; }')
+            action = QtWidgets.QWidgetAction(self.channels_menu)
+            action.setDefaultWidget(box)
+            self.channels_menu.addAction(action)
+            self.channel_actions[key] = box
+
+    def set_channel_shown(self, key, shown):
+        """ Draws or hides one channel's row """
+        (self.hidden.discard if shown else self.hidden.add)(key)
+        self._keys = None        # rows are rebuilt at the next redraw
+
+    def set_all_channels(self, shown):
+        for key, box in self.channel_actions.items():
+            box.setChecked(shown)    # each box's toggled signal updates self.hidden
 
     def closeEvent(self, event):
         self.timer.stop()
@@ -782,6 +841,11 @@ class SequenceViewer(QtWidgets.QMainWindow):
         """ Redraws from the recorder's snapshot (timer, GUI thread) """
         snap = self.recorder.snapshot()
         traces, meta = self._with_plan(*self._traces(snap))
+        # Every checked channel has a row, empty while it has no data (a TOF run, say, writes
+        # the analog levels once at Configure, outside any shot)
+        for key, label in self.info.listed():
+            meta.setdefault(key, self.info.row_meta(key, label))
+        meta = {key: row for key, row in meta.items() if key not in self.hidden}
         keys = sorted(meta)
         if keys != self._keys:
             self._rebuild_rows(meta)

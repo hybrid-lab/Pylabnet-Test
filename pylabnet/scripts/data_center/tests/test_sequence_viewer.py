@@ -364,7 +364,7 @@ class ViewerTests(unittest.TestCase):
         advance(recorder, clock, 0.3)
         viewer = SequenceViewer(recorder)
         viewer.update_view()
-        self.assertEqual(set(viewer.plots), {'ao4', 'dio1', 'OPX'})
+        self.assertEqual(set(viewer.plots), {'ao0', 'ao4', 'ao5', 'dio1', 'OPX'})
         # Coil row: setpoint in amps (0.5 V x 10 A/V) with the measured current in the same row
         _, y = viewer.curves[('ao4', 'now')].getData()
         self.assertAlmostEqual(float(y.max()), 5.0)
@@ -380,6 +380,32 @@ class ViewerTests(unittest.TestCase):
         viewer.update_view()
         self.assertGreater(len(viewer.curves[('ao4', 'prev')].getData()[0]), 0)
         self.assertIsNone(viewer.curves[('ao4', 'now')].getData()[0])
+        viewer.close()
+
+    def test_channels_menu_lists_every_line_and_hides_rows(self):
+        info = ChannelInfo(FAKE_CHANNELS)
+        # Every line of the module, analog before digital; the monitors ride on their coil rows
+        self.assertEqual([k for k, _ in info.listed()],
+                         sorted(['ao0', 'ao4', 'ao5'], key=info.label) + ['dio1'])
+        recorder, ni, clock = make_recorder()
+        ni.start_counter()
+        advance(recorder, clock, 0.1)
+        ni.write('ao4', 0.5)
+        ni.write('dio1', 1)
+        advance(recorder, clock, 0.3)
+        viewer = SequenceViewer(recorder)
+        self.assertEqual(set(viewer.channel_actions), {'ao0', 'ao4', 'ao5', 'dio1', 'OPX'})
+        viewer.update_view()
+        self.assertEqual(set(viewer.plots), {'ao0', 'ao4', 'ao5', 'dio1', 'OPX'})
+        viewer.channel_actions['dio1'].setChecked(False)
+        viewer.update_view()
+        self.assertEqual(set(viewer.plots), {'ao0', 'ao4', 'ao5', 'OPX'})
+        viewer.set_all_channels(False)
+        viewer.update_view()
+        self.assertEqual(set(viewer.plots), set())
+        viewer.set_all_channels(True)
+        viewer.update_view()
+        self.assertEqual(set(viewer.plots), {'ao0', 'ao4', 'ao5', 'dio1', 'OPX'})
         viewer.close()
 
     def test_line_switched_on_in_the_shot_starts_from_its_old_value(self):
@@ -418,7 +444,7 @@ class ViewerTests(unittest.TestCase):
             viewer.update_view()
             app.processEvents()
         again = (time.time() - start) / 5
-        self.assertEqual(len(viewer.plots), 6 + 1)    # six channels and the OPX row
+        self.assertEqual(len(viewer.plots), 6 + 1 + 1)    # six channels, the empty dio1 row and the OPX row
         self.assertLess(again, 0.5, f'redraw took {again:.2f} s (first {first:.2f} s)')
         viewer.close()
 
@@ -455,7 +481,7 @@ class PlanTests(unittest.TestCase):
         viewer = self.preview_and_run()
         self.assertTrue(viewer.show_plan.isEnabled())
         # Rows of the run, and of channels only the plan has
-        self.assertEqual(set(viewer.plots), {'ao0', 'ao4', 'dio1', 'OPX'})
+        self.assertEqual(set(viewer.plots), {'ao0', 'ao4', 'ao5', 'dio1', 'OPX'})
         x, y = viewer.curves[('ao4', 'plan')].getData()
         self.assertAlmostEqual(float(x[0]), 0.1, delta=0.03)
         self.assertAlmostEqual(float(y.max()), 5.0)     # in amps, as the preview drew it
@@ -477,14 +503,14 @@ class PlanTests(unittest.TestCase):
         viewer = self.preview_and_run()
         viewer.show_plan.setChecked(False)
         viewer.update_view()
-        self.assertEqual(set(viewer.plots), {'ao0', 'OPX'})
+        self.assertEqual(set(viewer.plots), {'ao0', 'ao4', 'ao5', 'dio1', 'OPX'})
         self.assertIsNone(viewer.plots['ao0'].legend)      # no plan shown, nothing to tell apart
         viewer.show_plan.setChecked(True)
         viewer.update_view()
         self.assertIn('ao4', viewer.plots)
         viewer.clear_plan()
         viewer.update_view()
-        self.assertEqual(set(viewer.plots), {'ao0', 'OPX'})
+        self.assertEqual(set(viewer.plots), {'ao0', 'ao4', 'ao5', 'dio1', 'OPX'})
         self.assertFalse(viewer.show_plan.isEnabled())
 
 
@@ -497,7 +523,7 @@ class DataTakerHookTests(unittest.TestCase):
         taker = SimpleNamespace(
             clients={'ni': make_client(FakeNIClient, ni)}, config={}, log=SimpleNamespace(error=print),
             dataset=SimpleNamespace(), sequence_recorder=None, sequence_viewer=None, preview_state=None)
-        for name in ('create_sequence_recorder', 'start_sequence_recorder', 'save_sequence'):
+        for name in ('create_sequence_recorder', 'start_sequence_recorder', 'save_sequence', 'sequence_viewer_wanted'):
             setattr(taker, name, getattr(DataTaker, name).__get__(taker))
         return taker
 
@@ -517,6 +543,39 @@ class DataTakerHookTests(unittest.TestCase):
             self.assertEqual(len(found), 1)
             self.assertIn('abc', found[0])
         taker.sequence_viewer.close()
+
+    def test_script_setting_turns_the_viewer_off(self):
+        """ A script with sequence_viewer = 0 in its INIT_DICT gets no recording, no window
+        and no saved sequence; = 1 gets them back on the next Run """
+        taker = self.make_taker(FakeNIServer())
+        taker.log = SimpleNamespace(error=print, info=lambda *a: None)
+        inputs = {'sequence_viewer': {'Sequence viewer (1/0)': 0.0}}
+        taker.dataset._input_dict = inputs
+        taker.dataset.get_input_parameter = lambda k: list(inputs[k].values())[0]
+        taker.create_sequence_recorder()
+        taker.start_sequence_recorder()
+        self.assertIsNone(taker.sequence_viewer)
+        self.assertFalse(taker.sequence_recorder.isRunning())
+        self.assertIsNone(taker.dataset.sequence_recorder)
+        with tempfile.TemporaryDirectory() as folder:
+            taker.save_sequence('run', folder, 'abc')
+            self.assertEqual(os.listdir(folder), [])
+        inputs['sequence_viewer'] = {'Sequence viewer (1/0)': 1.0}
+        taker.start_sequence_recorder()
+        self.assertTrue(taker.sequence_viewer.isVisible())
+        self.assertIs(taker.dataset.sequence_recorder, taker.sequence_recorder)
+        taker.sequence_recorder.stop()
+        taker.sequence_viewer.close()
+
+    def test_script_flag_turns_the_viewer_off_for_good(self):
+        """ A script with SEQUENCE_VIEWER = False never gets the viewer, with no row needed """
+        taker = self.make_taker(FakeNIServer())
+        taker.log = SimpleNamespace(error=print, info=lambda *a: None)
+        taker.module = SimpleNamespace(SEQUENCE_VIEWER=False)
+        taker.create_sequence_recorder()
+        taker.start_sequence_recorder()
+        self.assertIsNone(taker.sequence_viewer)
+        self.assertIsNone(taker.dataset.sequence_recorder)
 
     def test_reconfigure_rebinds_open_viewer(self):
         """ Configure again while the window is open: the next Run shows the new recorder """
