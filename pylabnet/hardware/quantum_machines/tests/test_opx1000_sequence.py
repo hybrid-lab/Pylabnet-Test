@@ -203,6 +203,12 @@ class RpcTests(unittest.TestCase):
         self.assertEqual(self.client.get_sequence_record()["clock_rate_hz"], 1e5)
         self.assertEqual(self.client.get_job_status()["status"], "canceled")
 
+    def test_mw_output_limits_read_only(self):
+        limits = self.client.get_mw_output_limits()
+        self.assertEqual(limits, OPX1000.opx_cfg.mw_output_limits)
+        limits.clear()
+        self.assertTrue(self.client.get_mw_output_limits())
+
     def test_no_job_status(self):
         self.assertIsNone(self.client.get_sequence_record())
         self.assertEqual(pickle.loads(self.service.exposed_get_job_status())["status"], "none")

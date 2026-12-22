@@ -2058,6 +2058,12 @@ class Driver:
         finally:
             self._lock.release()
 
+    def get_mw_output_limits(self):
+        """The MW safety allowlist this driver enforces: {(slot, port): {"min_frequency_hz",
+        "max_frequency_hz", "max_power_dbm"}}. Read-only: it is set in OPX1000Config.py on
+        the server, never by a client."""
+        return deepcopy(self._mw_limits)
+
     def module_usage(self):
         """Who holds which module, across every session sharing this lock."""
         return self._module_lock.usage()

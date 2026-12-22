@@ -121,6 +121,9 @@ class Service(ServiceBase):
         super().assign_module(module)
         self._simulated_job = None
 
+    def exposed_get_mw_output_limits(self):
+        return pickle.dumps(self._module.get_mw_output_limits())
+
     def exposed_get_module_usage(self):
         return pickle.dumps(self._module.module_usage())
 
@@ -522,6 +525,11 @@ class Client(ClientBase):
         analog_sampling_rate maps each analog port to its rate in Hz.
         """
         return pickle.loads(self._service.exposed_get_simulated_samples())
+
+    def get_mw_output_limits(self):
+        """The server's MW safety allowlist, {(slot, port): {"min_frequency_hz",
+        "max_frequency_hz", "max_power_dbm"}}; set in OPX1000Config.py on the server."""
+        return pickle.loads(self._service.exposed_get_mw_output_limits())
 
     def get_module_usage(self):
         """Return {(controller, slot): {"owner": "host:port", "since": epoch s}}
