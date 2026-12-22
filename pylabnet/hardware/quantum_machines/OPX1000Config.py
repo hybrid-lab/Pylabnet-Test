@@ -87,12 +87,14 @@ mw_output_limits = {
     #
     # mm-wave upconverter (LabShare users/Sandesh/18-mmwave-updown-converter), MW-FEM slot 2:
     # outputs 6 (I) and 7 (Q) -> ZMIQ-653H-E+ I/Q inputs, ~6 GHz (= 41 GHz cavity - 35 GHz LO),
-    # band 2; used through Driver.create_new_mw_iq_pair. NOT ENABLED: set max_power_dbm from
-    # the ZMIQ's I/Q input rating (and any pads) before uncommenting. The return path
-    # (ZMDB IF -> VLF-8400+ -> slot 2 input 1) must stay below -10 dBm at the OPX input:
-    # that is set by the hardware (pads), not by this allowlist.
-    # (2, 6): {"min_frequency_hz": 5.5e9, "max_frequency_hz": 6.5e9, "max_power_dbm": ...},
-    # (2, 7): {"min_frequency_hz": 5.5e9, "max_frequency_hz": 6.5e9, "max_power_dbm": ...},
+    # band 2; used through Driver.create_new_mw_iq_pair. Enable when cabled.
+    # +10 dBm cap: the ZMIQ datasheet (LabShare 04-mmwave/hardware/Mixers/data) gives no I/Q
+    # port rating; abs max is +24 dBm RF/LO and 32 mA DC, 1 dB compression +10 dBm, and the
+    # converter design (CONNECTIONS.md) plans full scale +1...+10 dBm. ~15 dB conversion loss
+    # at 6 GHz IF -> about -5 dBm at 41 GHz. The return path (ZMDB IF -> VLF-8400+ -> slot 2
+    # input 1) must stay below -10 dBm at the OPX input: set by pads, not by this allowlist.
+    # (2, 6): {"min_frequency_hz": 5.5e9, "max_frequency_hz": 6.5e9, "max_power_dbm": 10},
+    # (2, 7): {"min_frequency_hz": 5.5e9, "max_frequency_hz": 6.5e9, "max_power_dbm": 10},
 }
 
 
