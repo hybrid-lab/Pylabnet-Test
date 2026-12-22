@@ -74,7 +74,7 @@ def _peer_label(conn):
 # Arguments that may hold lists; the client pickles them (see _pack) so the server
 # never keeps an RPC proxy to a client-side object.
 _PICKLED_ARGUMENTS = ("wave_function", "wave_function_i", "wave_function_q",
-                      "if_frequency_hz", "amplitude_scale", "loopback")
+                      "if_frequency_hz", "amplitude_scale", "duration_ns", "length", "loopback")
 
 
 def _decode_waveform(kwargs):
@@ -136,10 +136,11 @@ class Service(ServiceBase):
     def exposed_set_ao_voltage(self, **kwargs):
         return self._module.set_ao_voltage(**_decode_waveform(kwargs))
 
-    def exposed_delay(self, length, elements=None):
+    def exposed_delay(self, length, elements=None, loop=None):
         if elements is not None and not isinstance(elements, str):
             elements = tuple(elements)
-        return self._module.delay(length=length, elements=elements)
+        length = _decode_waveform({"length": length})["length"]
+        return self._module.delay(length=length, elements=elements, loop=loop)
 
     def exposed_align(self, *elements):
         return self._module.align(*elements)
@@ -220,6 +221,9 @@ class Service(ServiceBase):
         if self._module.job is not None and self._module.job is self._simulated_job:
             raise RuntimeError("Capture results require a hardware run")
         return pickle.dumps(self._module.get_capture_update(label=label))
+
+    def exposed_get_count_update(self, label="counts"):
+        return pickle.dumps(self._module.get_count_update(label=label))
 
     def exposed_get_results(self, timeout=10):
         # The driver refuses simulated results except the MW kinds a loopback makes.
@@ -346,8 +350,9 @@ class Client(ClientBase):
             fem_slot=fem_slot, controller=controller,
         )
 
-    def delay(self, length, elements=None):
-        return self._service.exposed_delay(length=length, elements=elements)
+    def delay(self, length, elements=None, *, loop=None):
+        """Wait `length` ns (or a list: one per iteration of loop_start() loop `loop`)."""
+        return self._service.exposed_delay(length=_pack(length), elements=elements, loop=loop)
 
     def align(self, *elements):
         return self._service.exposed_align(*elements)
@@ -435,9 +440,11 @@ class Client(ClientBase):
         """Queue a new IF (Hz): one value, or a list with one per iteration of `loop`."""
         return self._service.exposed_set_mw_frequency(element, if_frequency_hz=_pack(if_frequency_hz), loop=loop)
 
-    def play_mw(self, element, *, amplitude_scale=1.0, loop=None):
-        """Queue a MW element's operation scaled by amplitude_scale (a value or per-iteration list)."""
-        return self._service.exposed_play_mw(element, amplitude_scale=_pack(amplitude_scale), loop=loop)
+    def play_mw(self, element, *, amplitude_scale=1.0, duration_ns=None, loop=None):
+        """Queue a MW element's operation, scaled by amplitude_scale and played for duration_ns
+        (each a value or a per-iteration list of loop `loop`); see Driver.play_mw."""
+        return self._service.exposed_play_mw(element, amplitude_scale=_pack(amplitude_scale),
+                                             duration_ns=_pack(duration_ns), loop=loop)
 
     def measure_mw(self, element, label, *, amplitude_scale=1.0, loop=None, raw=False):
         """Queue a demodulated (or raw, raw=True) MW measurement recorded as `label`."""
@@ -475,10 +482,11 @@ class Client(ClientBase):
 
     def count_ai_pulses(
         self, ai_channel, num_windows, window_ns=1000000, threshold_adc=-500,
-        polarity="Below", max_tags=1024, *, fem_slot=defaults.default_fem_slot,
+        polarity="Below", max_tags=1024, *, fem_slot=defaults.SNSPD_SLOT,
         controller=defaults.default_controller, time_of_flight=28, label="counts",
     ):
-        """Queue hardware threshold counting; threshold/polarity use ADC codes."""
+        """Queue hardware threshold counting (SNSPD slot by default); threshold/polarity
+        use ADC codes. Read it while it runs with get_count_update()."""
         return self._service.exposed_count_ai_pulses(
             ai_channel=ai_channel, num_windows=num_windows, window_ns=window_ns,
             threshold_adc=threshold_adc, polarity=polarity, max_tags=max_tags,
@@ -488,7 +496,7 @@ class Client(ClientBase):
 
     def capture_ai_pulses(
         self, ai_channel, num_blocks, threshold_adc=-500, polarity="Below", *,
-        block_ns=16000, bin_ns=4, max_tags=64, fem_slot=defaults.default_fem_slot,
+        block_ns=16000, bin_ns=4, max_tags=64, fem_slot=defaults.SNSPD_SLOT,
         controller=defaults.default_controller, time_of_flight=28, label="capture",
     ):
         """Queue back-to-back blocks that send out a waveform only around pulses.
@@ -505,6 +513,10 @@ class Client(ClientBase):
     def get_capture_update(self, label="capture"):
         """Return pulses, gaps and progress since the last call; works while running."""
         return pickle.loads(self._service.exposed_get_capture_update(label=label))
+
+    def get_count_update(self, label="counts"):
+        """Counts per window since the last call, plus running totals; works while running."""
+        return pickle.loads(self._service.exposed_get_count_update(label=label))
 
     def get_results(self, timeout=10):
         """Fetch completed ADC/count streams as local dictionaries/lists."""

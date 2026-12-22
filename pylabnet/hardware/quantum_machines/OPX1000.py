@@ -137,6 +137,15 @@ def _whole_hz(value, name):
     return value
 
 
+def _cos_sin(degrees):
+    """cos + j sin of an angle in degrees, exact at multiples of 90."""
+    from math import cos, radians, sin
+    quarter, rest = divmod(degrees, 90.0)
+    if rest == 0:
+        return (1, 1j, -1, -1j)[int(quarter) % 4]
+    return complex(cos(radians(degrees)), sin(radians(degrees)))
+
+
 def _gaussian_samples(amplitude, length, gauss_sd):
     """Gaussian of `length` samples: zero endpoints, sampled peak equal to amplitude."""
     amplitude = _finite(amplitude, "amplitude")
@@ -177,6 +186,89 @@ SIMULATED_RESULT_KINDS = ("mw_demod", "mw_raw")
 # ts: start time of every block. block, counts: one entry per block sent out.
 # tags: min(counts, max_tags) entries per block sent out. bins: num_bins each.
 CAPTURE_STREAMS = ("ts", "block", "counts", "tags", "bins")
+
+
+class _CountReader:
+    """Reads a count_ai_pulses() job's counts window by window, while it runs.
+
+    Keeps only running totals, so a run of any length costs little memory here.
+    Window start times are QUA clock cycles (4 ns); the gaps between windows (the
+    time the OPX takes to store one window and open the next) are measured, not assumed.
+    """
+
+    def __init__(self, job, label, spec):
+        self.job, self.label, self.spec = job, label, spec
+        self._read = 0          # windows fetched so far
+        self._t0 = None         # first window's start, in clock cycles
+        self._last_start = None
+        self._dead_ns = 0
+        self._overlap = False
+        self._total = 0
+        self._saturated = 0
+        self._settled = False
+
+    def _handle(self, name):
+        handle = self.job.result_handles.get(name)
+        if handle is None:
+            raise RuntimeError("Missing count stream: " + name)
+        return handle
+
+    def _fetch(self, name, start, stop):
+        import numpy as np
+        if stop <= start:
+            return np.zeros(0, dtype=np.int64)
+        data = self._handle(name).fetch(slice(start, stop), flat_struct=True)
+        if isinstance(data, dict):
+            data = data["value"]
+        data = np.asarray(data)
+        if data.dtype.names and "value" in data.dtype.names:
+            data = data["value"]
+        data = data.reshape(-1).astype(np.int64)
+        if data.size != stop - start:
+            raise RuntimeError("Count stream {} returned {} values, expected {}".format(
+                name, data.size, stop - start))
+        return data
+
+    def poll(self):
+        import numpy as np
+        status = _state_name(self.job.get_status())
+        finished = status in _FINISHED_STATE_NAMES  # read first: then the counts are final
+        if finished and not self._settled:
+            self.job.result_handles.wait_for_all_values(timeout=10)
+            self._settled = True
+        counts_name, starts_name = self.label, self.label + "__starts"
+        stop = min(int(self._handle(counts_name).count_so_far()),
+                   int(self._handle(starts_name).count_so_far()))
+        counts = self._fetch(counts_name, self._read, stop)
+        starts = self._fetch(starts_name, self._read, stop)
+        self._read = stop
+        window = self.spec["window_ns"]
+        if starts.size:
+            if self._t0 is None:
+                self._t0 = int(starts[0])
+            previous = np.concatenate([[self._last_start if self._last_start is not None else starts[0]],
+                                       starts])
+            gaps = np.diff(previous)[1 if self._last_start is None else 0:] * 4 - window
+            self._overlap = self._overlap or bool(np.any(gaps < 0))
+            self._dead_ns += int(np.maximum(gaps, 0).sum())
+            self._last_start = int(starts[-1])
+        saturated = counts >= self.spec["max_tags"]
+        self._total += int(counts.sum())
+        self._saturated += int(saturated.sum())
+        live_s = self._read * window * 1e-9
+        valid = not self._saturated and not self._overlap
+        return {
+            "counts": counts.tolist(),
+            "window_start_ns": ((starts - (self._t0 or 0)) * 4).tolist(),
+            "saturated": saturated.tolist(),
+            "windows_read": self._read, "windows_requested": self.spec["num_windows"],
+            "window_ns": window, "total_counts": self._total, "live_time_s": live_s,
+            "count_rate_hz": self._total / live_s if valid and live_s else None,
+            "saturated_windows": self._saturated, "dead_ns": self._dead_ns,
+            "timing_overlap": self._overlap, "status": status,
+            "finished": finished and self._read >= min(
+                int(self._handle(counts_name).count_so_far()), int(self._handle(starts_name).count_so_far())),
+        }
 
 
 class _CaptureReader:
@@ -428,8 +520,10 @@ class Driver:
         self._last_result_specs = {}
         self._result_job = None
         self._capture_readers = {}
+        self._count_readers = {}
         self._loops = {}  # label -> {"count", "average"} of this stack's loops
         self._for_vars = {}  # for_() variable name -> int or "fixed"
+        self._mw_pairs = {}  # I/Q pair name -> (I element, Q element), see create_new_mw_iq_pair
         self._blocks = []  # open loop_start()/for_() blocks, innermost last: (kind, label)
         self._job_simulated = False
         self._last_program = None  # (QUA program, config) of the last submission
@@ -447,6 +541,7 @@ class Driver:
         self._result_specs = {}
         self._loops = {}
         self._for_vars = {}
+        self._mw_pairs = {}
         self._blocks = []
         self.adding_to_stack = True
 
@@ -1075,8 +1170,9 @@ class Driver:
         return fem, outputs, full_scale, if_hz
 
     def _mw_waveforms(self, slot, channel, full_scale, pulse, fs_amplitude, length,
-                      wave_function_i=None, wave_function_q=None, gauss_sd=None):
-        """Return the (I, Q) waveform definitions of a MW pulse, refused if too strong."""
+                      wave_function_i=None, wave_function_q=None, gauss_sd=None, rotation=None):
+        """Return the (I, Q) waveform definitions of a MW pulse, refused if too strong.
+        rotation: complex factor applied to I + jQ (phase and gain of an I/Q pair's Q port)."""
         if pulse == "const":
             i_wave = {"type": "constant", "sample": _finite(fs_amplitude, "fs_amplitude")}
             q_wave = {"type": "constant", "sample": 0.0}
@@ -1096,10 +1192,26 @@ class Driver:
             q_wave = {"type": "arbitrary", "samples": q_samples}
         else:
             raise ValueError("pulse must be const, gauss, or arbitrary")
+        if rotation is not None:
+            i_wave, q_wave = self._rotate(i_wave, q_wave, complex(rotation))
         probe = {"pulses": {"p": {"waveforms": {"I": "i", "Q": "q"}}},
                  "waveforms": {"i": i_wave, "q": q_wave}}
         self._mw_check_power(slot, channel, full_scale, *self._mw_iq_samples(probe, "p"))
         return i_wave, q_wave
+
+    @staticmethod
+    def _rotate(i_wave, q_wave, factor):
+        """(I, Q) waveforms of factor * (I + jQ); constants stay constant."""
+        if i_wave["type"] == q_wave["type"] == "constant":
+            value = factor * complex(i_wave["sample"], q_wave["sample"])
+            return ({"type": "constant", "sample": value.real},
+                    {"type": "constant", "sample": value.imag})
+        def samples(wave, n):
+            return wave["samples"] if wave["type"] == "arbitrary" else [wave["sample"]] * n
+        n = max(len(w["samples"]) for w in (i_wave, q_wave) if w["type"] == "arbitrary")
+        values = [factor * complex(i, q) for i, q in zip(samples(i_wave, n), samples(q_wave, n))]
+        return ({"type": "arbitrary", "samples": [v.real for v in values]},
+                {"type": "arbitrary", "samples": [v.imag for v in values]})
 
     def _new_mw_names(self, kind, controller, slot, channel):
         """Unused (element, pulse, I waveform, Q waveform) names for a new MW element."""
@@ -1180,6 +1292,84 @@ class Driver:
         self.config["waveforms"][wf_q] = q_wave
         self.elems.append(name)
         return name
+
+    # ------------------------------------------------------------------
+    # I/Q pairs: two MW outputs at the same frequency, 90 degrees apart, driving the I and
+    # Q inputs of an external I/Q mixer (the mm-wave upconverter: MW slot 2 outputs 6/7).
+    # ------------------------------------------------------------------
+    def create_new_mw_iq_pair(
+        self, i_channel=None, q_channel=None, *, fem_slot=None, band=None,
+        upconverter_frequency_hz=None, if_frequency_hz=0, full_scale_power_dbm=-11,
+        fs_amplitude=0.1, length=opx_cfg.default_length, pulse="const", gauss_sd=None,
+        phase_deg=90.0, q_gain=1.0, readout_input=None,
+        downconverter_frequency_hz=None, time_of_flight=opx_cfg.min_time_of_flight_ns,
+        gain_db=0, upconverter=1, controller=opx_cfg.default_controller,
+    ):
+        """Create an I/Q pair on two MW outputs; return its name, usable wherever a MW
+        element name is (play_mw, set_mw_frequency, measure_mw, align, delay).
+
+        Both outputs play the same pulse at the same LO + IF. The Q output's is turned
+        by phase_deg (nominally 90) and scaled by q_gain: the two trims that null the
+        external mixer's image (tune them on a spectrum analyzer). Both ports must be in
+        mw_output_limits, share band and full scale, and the pair keeps them in step:
+        every operation on the pair aligns the two first.
+
+        readout_input: a MW input (1 or 2). The pair then reads out: measure_mw(pair)
+        plays both outputs and records the input (via the I element; pulse must be
+        "const"). downconverter_frequency_hz, time_of_flight, gain_db: as in
+        create_new_mw_readout_elem. Other arguments as in create_new_mw_elem.
+        """
+        i_ch, q_ch = _integer(i_channel, "i_channel"), _integer(q_channel, "q_channel")
+        if i_ch == q_ch:
+            raise ValueError("The I and Q outputs must differ")
+        q_gain = _finite(q_gain, "q_gain")
+        if not 0 < q_gain <= 2:
+            raise ValueError("q_gain must be in (0, 2]")
+        rotation = q_gain * complex(_cos_sin(_finite(phase_deg, "phase_deg")))
+        common = dict(fem_slot=fem_slot, band=band, upconverter_frequency_hz=upconverter_frequency_hz,
+                      if_frequency_hz=if_frequency_hz, full_scale_power_dbm=full_scale_power_dbm,
+                      fs_amplitude=fs_amplitude, length=length, upconverter=upconverter,
+                      controller=controller)
+        saved = deepcopy(self.config), dict(self.elem_counters), list(self.elems)
+        try:
+            if readout_input is None:
+                i_el = self.create_new_mw_elem(pulse, i_ch, gauss_sd=gauss_sd, **common)
+            else:
+                if pulse != "const":
+                    raise ValueError("A readout I/Q pair plays a constant pulse")
+                i_el = self.create_new_mw_readout_elem(
+                    i_ch, readout_input, downconverter_frequency_hz=downconverter_frequency_hz,
+                    time_of_flight=time_of_flight, gain_db=gain_db, **common)
+            q_el = self.create_new_mw_elem(pulse, q_ch, gauss_sd=gauss_sd, **common)
+            # Rotate the Q element's pulse (power is checked again by the safety audit).
+            slot = _integer(fem_slot, "fem_slot")
+            q_pulse = self.config["pulses"][self.config["elements"][q_el]["operations"][pulse]]
+            names = q_pulse["waveforms"]
+            full_scale = self.config["controllers"][controller]["fems"][slot]["analog_outputs"][q_ch][
+                "full_scale_power_dbm"]
+            i_wave, q_wave = self._rotate(self.config["waveforms"][names["I"]],
+                                          self.config["waveforms"][names["Q"]], rotation)
+            probe = {"pulses": {"p": {"waveforms": {"I": "i", "Q": "q"}}},
+                     "waveforms": {"i": i_wave, "q": q_wave}}
+            self._mw_check_power(slot, q_ch, full_scale, *self._mw_iq_samples(probe, "p"))
+            self.config["waveforms"][names["I"]], self.config["waveforms"][names["Q"]] = i_wave, q_wave
+        except Exception:
+            self.config, counters, self.elems = saved
+            self.elem_counters.clear()
+            self.elem_counters.update(counters)
+            raise
+        key = ("mwiq", controller, slot, i_ch, q_ch)
+        while True:
+            self.elem_counters[key] += 1
+            name = "mwiq_{}_fem{}_ch{}{}_{}".format(controller, slot, i_ch, q_ch, self.elem_counters[key])
+            if name not in self.config["elements"] and name not in self._mw_pairs:
+                break
+        self._mw_pairs[name] = (i_el, q_el)
+        return name
+
+    def _pair(self, name):
+        """(I element, Q element) if `name` is an I/Q pair, else None."""
+        return self._mw_pairs.get(name)
 
     def _adc_gate_marker(self):
         """The reserved always-on digital marker that lets an input record raw ADC data."""
@@ -1284,6 +1474,12 @@ class Driver:
         checked against the port's band and mw_output_limits, like the element's own IF.
         """
         self._require_stack()
+        pair = self._pair(element)
+        if pair is not None:
+            self.align(*pair)  # keep the two outputs' phases in step
+            for part in pair:
+                self.set_mw_frequency(part, if_frequency_hz, loop=loop)
+            return
         if "MWInput" not in self.config["elements"].get(element, {}):
             raise ValueError("Unknown MW element: {}".format(element))
         values = self._per_iteration(if_frequency_hz, loop, "if_frequency_hz",
@@ -1300,15 +1496,45 @@ class Driver:
         for if_hz in values:
             self._mw_check_span(slot, port, port_config["band"], lo_hz, if_hz)
 
-    def play_mw(self, element, *, amplitude_scale=1.0, loop=None):
-        """Queue the (single) operation of a MW element, its waveform scaled by
-        amplitude_scale in [-1, 1]: one value, or one per iteration of open loop `loop`."""
+    def play_mw(self, element, *, amplitude_scale=1.0, duration_ns=None, loop=None):
+        """Queue the (single) operation of a MW element.
+
+        amplitude_scale: its waveform scaled by this, in [-1, 1].
+        duration_ns: play it for this long instead of its own length (ns, >= 16, a
+        multiple of 4); constant-waveform pulses only (e.g. a time-Rabi sweep).
+        Each may be one value, or a list with one value per iteration of the open
+        loop `loop`. An I/Q pair plays on both its outputs, aligned.
+        """
         self._require_stack()
-        operations = self._mw_element(element)["operations"]
+        pair = self._pair(element)
+        if pair is not None:
+            self.align(*pair)
+            for part in pair:
+                self.play_mw(part, amplitude_scale=amplitude_scale, duration_ns=duration_ns, loop=loop)
+            return
+        config = self._mw_element(element)
+        operations = config["operations"]
         if len(operations) != 1:
             raise ValueError("play_mw needs an element with one operation")
-        scale = self._per_iteration(amplitude_scale, loop, "amplitude_scale", self._scale)
-        self.stack.append(("mw_play", element, next(iter(operations)), scale, loop))
+        operation = next(iter(operations))
+        if loop is not None and not any(isinstance(v, (list, tuple)) for v in (amplitude_scale, duration_ns)):
+            raise ValueError("play_mw: loop={!r} needs a list of amplitude_scale or duration_ns "
+                             "values".format(loop))
+        scale = self._value_or_list(amplitude_scale, loop, "amplitude_scale", self._scale)
+        duration = None
+        if duration_ns is not None:
+            pulse = self.config["pulses"][operations[operation]]
+            if any(self.config["waveforms"][name].get("type") != "constant"
+                   for name in pulse["waveforms"].values()):
+                raise ValueError("duration_ns needs a constant-waveform pulse; {} is shaped".format(element))
+            duration = self._value_or_list(duration_ns, loop, "duration_ns", lambda v: _duration_ns(v) // 4)
+        self.stack.append(("mw_play", element, operation, scale, loop, duration))
+
+    def _value_or_list(self, values, loop, name, convert):
+        """A list: one value per iteration of `loop` (see _per_iteration); else one value."""
+        if isinstance(values, (list, tuple)):
+            return self._per_iteration(values, loop, name, convert)
+        return convert(values)
 
     def measure_mw(self, element, label, *, amplitude_scale=1.0, loop=None, raw=False):
         """Queue the "readout" pulse of a MW readout element and record it as `label`.
@@ -1322,6 +1548,16 @@ class Driver:
         the outermost or the innermost of those loops; a raw trace may have no loop or
         only the averaging loop. Each label is measured at one place in the stack.
         """
+        pair = self._pair(element)
+        if pair is not None:
+            # The Q output plays its part while the I (readout) element measures.
+            i_el, q_el = pair
+            self._mw_element(i_el, readout=True)
+            self._check_result_label(label, in_loop=True)
+            self.align(*pair)
+            self.play_mw(q_el, amplitude_scale=amplitude_scale, loop=loop)
+            self.measure_mw(i_el, label, amplitude_scale=amplitude_scale, loop=loop, raw=raw)
+            return element
         self._check_result_label(label, in_loop=True)
         if any(kind != "loop" for kind, _ in self._blocks):
             raise ValueError("measure_mw cannot be inside a for_() loop: use loop_start(), "
@@ -1443,7 +1679,7 @@ class Driver:
 
     def count_ai_pulses(
         self, ai_channel, num_windows, window_ns=1000000, threshold_adc=-500,
-        polarity="Below", max_tags=1024, *, fem_slot=opx_cfg.default_fem_slot,
+        polarity="Below", max_tags=1024, *, fem_slot=opx_cfg.SNSPD_SLOT,
         controller=opx_cfg.default_controller, time_of_flight=28, label="counts",
     ):
         """Queue repeated hardware threshold-counting gates on an LF input.
@@ -1452,13 +1688,15 @@ class Driver:
         and start timestamps are saved per gate. Full tag arrays are flagged:
         such results cannot establish an accurate count rate/live time.
         Threshold/polarity are in internal signed ADC codes; verify with trace.
+        Read the counts while it runs with get_count_update(), or all at the end with
+        get_results(). fem_slot defaults to the SNSPD slot (OPX1000Config.SNSPD_SLOT).
         """
         self._check_result_label(label)
         num_windows = _integer(num_windows, "num_windows")
         window_ns = _duration_ns(window_ns)
         max_tags = _integer(max_tags, "max_tags")
-        if num_windows > 1000000 or window_ns > 1000000000 or max_tags > 65536:
-            raise ValueError("Limits: 1e6 windows, 1 second/gate, 65536 tags/gate")
+        if num_windows > 2**31 - 1 or window_ns > 1000000000 or max_tags > 65536:
+            raise ValueError("Limits: 2**31 - 1 windows, 1 second/gate, 65536 tags/gate")
         element, _, output = self._new_ai_element(
             ai_channel, window_ns, fem_slot, controller, time_of_flight,
             threshold_adc, polarity,
@@ -1473,7 +1711,7 @@ class Driver:
 
     def capture_ai_pulses(
         self, ai_channel, num_blocks, threshold_adc=-500, polarity="Below", *,
-        block_ns=16000, bin_ns=4, max_tags=64, fem_slot=opx_cfg.default_fem_slot,
+        block_ns=16000, bin_ns=4, max_tags=64, fem_slot=opx_cfg.SNSPD_SLOT,
         controller=opx_cfg.default_controller, time_of_flight=28, label="capture",
     ):
         """Queue back-to-back input blocks that keep a waveform only around pulses.
@@ -1529,6 +1767,24 @@ class Driver:
                 if self.job is None or spec is None or spec.get("kind") != "capture":
                     raise RuntimeError("No capture_ai_pulses() run named " + repr(label))
                 reader = self._capture_readers[label] = _CaptureReader(self.job, label, spec)
+            return reader.poll()
+
+    def get_count_update(self, label="counts"):
+        """Return the windows a count_ai_pulses() run produced since the last call.
+
+        Works while the job runs (e.g. a long SNSPD trace): counts per window, their
+        start times, saturation, and running totals (live time, count rate, dead time).
+        See _CountReader.poll() for the fields.
+        """
+        with self._lock:
+            reader = self._count_readers.get(label)
+            if reader is None:
+                spec = self._last_result_specs.get(label)
+                if self.job is None or spec is None or spec.get("kind") != "counts":
+                    raise RuntimeError("No count_ai_pulses() run named " + repr(label))
+                if self._job_simulated:
+                    raise RuntimeError("Count results require a hardware run")
+                reader = self._count_readers[label] = _CountReader(self.job, label, spec)
             return reader.poll()
 
     def get_results(self, timeout=10):
@@ -1641,15 +1897,30 @@ class Driver:
     def _elements(self, elements):
         # Accept a single name as well as an iterable of names.
         elements = (elements,) if isinstance(elements, str) else tuple(elements or ())
+        expanded = []
         for element in elements:
-            if element not in self.config["elements"]:
+            if element in self._mw_pairs:
+                expanded.extend(self._mw_pairs[element])
+            elif element in self.config["elements"]:
+                expanded.append(element)
+            else:
                 raise ValueError("Unknown element: {}".format(element))
-        return elements
+        return tuple(expanded)
 
-    def delay(self, length, elements=None):
-        """Queue a wait in ns (>=16, multiple of 4); None waits on all elements."""
+    def delay(self, length, elements=None, *, loop=None):
+        """Queue a wait in ns (>=16, multiple of 4); None waits on all elements.
+
+        length may also be a list with one wait per iteration of the open loop_start()
+        loop `loop` (e.g. the delay of a T1 or Ramsey sweep)."""
         self._require_stack()
-        self.stack.append(("wait", _duration_ns(length) // 4, self._elements(elements)))
+        elements = self._elements(elements)
+        if isinstance(length, (list, tuple)):
+            cycles = self._per_iteration(length, loop, "length", lambda v: _duration_ns(v) // 4)
+            self.stack.append(("wait_var", cycles, elements, loop))
+        elif loop is not None:
+            raise ValueError("delay: loop={!r} needs a list of lengths".format(loop))
+        else:
+            self.stack.append(("wait", _duration_ns(length) // 4, elements))
 
     def align(self, *elements):
         """Queue synchronization of named elements, or all elements if omitted."""
@@ -1667,8 +1938,15 @@ class Driver:
         for k, op in enumerate(self.stack):
             if op[0] == "mw_frequency" and op[3] is not None:
                 self._qua_arrays[k] = qua.declare(int, value=op[2])
-            elif op[0] in ("mw_play", "mw_measure") and op[4] is not None:
+            elif op[0] == "mw_measure" and op[4] is not None:
                 self._qua_arrays[k] = qua.declare(qua.fixed, value=op[3])
+            elif op[0] == "mw_play":
+                if isinstance(op[3], list):
+                    self._qua_arrays[(k, "scale")] = qua.declare(qua.fixed, value=op[3])
+                if isinstance(op[5], list):
+                    self._qua_arrays[(k, "duration")] = qua.declare(int, value=op[5])
+            elif op[0] == "wait_var":
+                self._qua_arrays[k] = qua.declare(int, value=op[1])
             if op[0] == "mw_measure":
                 label, raw = op[2], op[5]
                 if raw:
@@ -1679,8 +1957,8 @@ class Driver:
                         "I_stream": qua.declare_stream(), "Q_stream": qua.declare_stream()}
 
     def _qua_value(self, k, values, loop):
-        """The constant, or this iteration's entry of the array declared for stack op k."""
-        if loop is None:
+        """The constant, or this iteration's entry of the array declared under key k."""
+        if not isinstance(values, list):
             return values
         return self._qua_arrays[k][self._qua_loop_vars[loop]]
 
@@ -1698,6 +1976,8 @@ class Driver:
                 qua.play(op[2], op[1])
             elif op[0] == "wait":
                 qua.wait(op[1], *op[2])
+            elif op[0] == "wait_var":
+                qua.wait(self._qua_value(k, op[1], op[3]), *op[2])
             elif op[0] == "align":
                 qua.align(*op[1])
             elif op[0] == "loop_start":
@@ -1718,8 +1998,12 @@ class Driver:
             elif op[0] == "mw_frequency":
                 qua.update_frequency(op[1], self._qua_value(k, op[2], op[3]))
             elif op[0] == "mw_play":
-                _, element, operation, scale, loop = op
-                qua.play(self._scaled(qua, operation, self._qua_value(k, scale, loop)), element)
+                _, element, operation, scale, loop, duration = op
+                pulse = self._scaled(qua, operation, self._qua_value((k, "scale"), scale, loop))
+                if duration is None:
+                    qua.play(pulse, element)
+                else:
+                    qua.play(pulse, element, duration=self._qua_value((k, "duration"), duration, loop))
             elif op[0] == "mw_measure":
                 _, element, label, scale, loop, raw = op
                 pulse = self._scaled(qua, "readout", self._qua_value(k, scale, loop))
@@ -1830,7 +2114,7 @@ class Driver:
             if op[0] == "mw_frequency":
                 self._check_mw_if(op[1], op[2] if op[3] is not None else [op[2]])
             elif op[0] in ("mw_play", "mw_measure"):
-                scales = op[3] if op[4] is not None else [op[3]]
+                scales = op[3] if isinstance(op[3], list) else [op[3]]
                 for scale in scales:
                     self._scale(scale)
         qua = _qua()
@@ -1951,6 +2235,7 @@ class Driver:
             self._last_result_specs = deepcopy(self._result_specs)
             self._cached_results = self._cached_for = None
             self._capture_readers = {}
+            self._count_readers = {}
             self.stack = []
             self.adding_to_stack = False
         if wait:
@@ -2154,7 +2439,7 @@ class Driver:
             "play", "mw_play", "mw_measure", "mw_frequency", "measure_adc", "count_adc",
             "capture_adc", "pulse_train")}
         for op in self.stack:
-            if op[0] == "wait":
+            if op[0] in ("wait", "wait_var"):
                 used.update(op[2])
             elif op[0] == "align":
                 used.update(op[1])
@@ -2181,10 +2466,18 @@ class Driver:
         static = True
         for op, children in items:
             kind, node, spent = op[0], None, {}
-            if kind in ("play", "mw_play"):
+            if kind == "mw_play" and isinstance(op[5], list):
+                node = {"op": "play", "element": op[1], "duration_ns": None, "pulse": op[2],
+                        "static": False}
+            elif kind in ("play", "mw_play"):
                 length = self._pulse_ns(op[1], op[2])
+                if kind == "mw_play" and op[5] is not None:
+                    length = op[5] * 4
                 node = {"op": "play", "element": op[1], "duration_ns": length, "pulse": op[2]}
                 spent = {op[1]: length}
+            elif kind == "wait_var":
+                node = {"op": "wait", "elements": list(op[2] or all_elements), "duration_ns": None,
+                        "static": False}
             elif kind in ("mw_measure", "measure_adc"):
                 length = self._pulse_ns(op[1], "readout")
                 node = {"op": "measure", "element": op[1], "duration_ns": length}
@@ -2272,3 +2565,4 @@ class Driver:
                 self._last_result_specs = {}
                 self._cached_results = self._cached_for = None
                 self._capture_readers = {}
+                self._count_readers = {}
