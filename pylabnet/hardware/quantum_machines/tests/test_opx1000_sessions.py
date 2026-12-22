@@ -149,8 +149,8 @@ class ModuleLockTests(unittest.TestCase):
 
 class PerConnectionRpcTests(unittest.TestCase):
     def setUp(self):
-        self.sessions = Sessions(lambda module_lock, owner: Driver(
-            dummy=True, module_lock=module_lock, owner=owner))
+        self.sessions = Sessions(lambda module_lock, owner, sequence_log: Driver(
+            dummy=True, module_lock=module_lock, owner=owner, sequence_log=sequence_log))
         self.server = ThreadedServer(
             classpartial(Service, self.sessions), hostname="127.0.0.1", port=0,
             protocol_config={"allow_public_attrs": True},

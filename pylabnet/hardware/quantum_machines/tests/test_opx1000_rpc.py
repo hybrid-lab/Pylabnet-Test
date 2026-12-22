@@ -76,7 +76,8 @@ class RpcTests(unittest.TestCase):
         self.driver.job = job
         self.driver.execute = Mock(return_value=job)
         result = self.client.execute(wait=False, timeout=2)
-        self.assertIs(type(result), dict)
+        # A plain dict of local values (plus methods that call back for this job id).
+        self.assertIsInstance(result, dict)
         self.assertEqual(result, {"job_id": "hardware-job", "simulated": False})
         self.driver.execute.assert_called_once_with(
             wait=False, timeout=2, simulate=False, duration=4000
@@ -171,7 +172,7 @@ class ServerLaunchTests(unittest.TestCase):
         # One throwaway driver is built at launch to catch config errors early.
         driver_class.assert_called_once_with(
             device_name="OPX1000", logger=logger, dummy=False,
-            module_lock=ANY, owner="launch check",
+            module_lock=ANY, owner="launch check", sequence_log=None,
         )
         driver_class.return_value.close.assert_called_once_with()
         self.assertIs(server, generic_server.return_value)

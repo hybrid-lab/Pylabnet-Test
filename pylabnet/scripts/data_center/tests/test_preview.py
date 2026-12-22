@@ -183,7 +183,7 @@ class SimJobTests(unittest.TestCase):
             el = driver.set_digital_voltage(element=None, pulse=None, do_channel=1, length=500, delay=0,
                                             buffer=0, simulate=False)
             driver.delay(int(1e9 / rate_hz) - 500, [el])
-        return driver.execute()
+        return driver.execute(wait=False)
 
     def test_clock_program_plays_the_clock(self):
         clock = VirtualClock()

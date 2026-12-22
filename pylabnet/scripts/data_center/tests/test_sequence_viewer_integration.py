@@ -33,9 +33,7 @@ from pylabnet.scripts.data_center import simulation
 from pylabnet.scripts.data_center.sequence_viewer import ChannelInfo, SequenceRecorder, SequenceViewer
 from pylabnet.scripts.data_center.tests.fake_sequence_clients import FAKE_CHANNELS
 
-# The OPX client module imports qualang_tools at once: imported after its stand-ins
-simulation.stand_in_qualang_tools()
-from pylabnet.network.client_server import OPX as opx_rpc    # noqa: E402
+from pylabnet.network.client_server import OPX as opx_rpc
 
 app = QtWidgets.QApplication.instance() or QtWidgets.QApplication(sys.argv[:1])
 

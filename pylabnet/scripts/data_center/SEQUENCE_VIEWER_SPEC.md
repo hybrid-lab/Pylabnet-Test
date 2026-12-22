@@ -117,30 +117,33 @@ asking the monitor. `coil_currents` starts the monitor (`ai_card.start_monitor(l
 if needed. The coil current stays a DataTaker setting in each script (`coil_current_a`).
 The Rigol (`MOT_COIL_SUPPLY`) is gone from scripts, `NEEDED` lists and DataTaker configs.
 
-## 6. OPX record (pylabnet `hardware/quantum_machines/OPX.py`)
+## 6. OPX record (pylabnet `hardware/quantum_machines/OPX1000.py`, the one OPX driver)
 
-Made in `execute()` from the stack, before it is cleared:
+Made in `execute()` from the stack, before it is cleared, for hardware runs only (not
+`execute(simulate=True)`). One `SequenceLog` is shared by every client session of the OPX
+server, so the viewer (its own client) sees what the experiment script submitted:
 
 ```python
 {
   "id": "…", "source": "opx", "submitted_at": 1765480000.5,
-  "elements": {"generic_di_elem_ch1_1": {"kind": "do", "port": 1}},
+  "elements": {"do_con1_fem3_ch1_1": {"kind": "do", "slot": 3, "port": 1}},   # kind: do, ao, ai or mw
   "program": [                                   # the stack as a tree, durations in ns
-     {"op": "for", "count": 2147483647, "body_ns": 10000, "body": [
-         {"op": "play", "element": "generic_di_elem_ch1_1", "pulse": "ON", "duration_ns": 500},
-         {"op": "wait", "elements": ["generic_di_elem_ch1_1"], "duration_ns": 9500}]},
+     {"op": "for", "var": "i", "count": 2147483647, "body_ns": 10000, "body": [
+         {"op": "play", "element": "do_con1_fem3_ch1_1", "pulse": "ON", "duration_ns": 500},
+         {"op": "wait", "elements": ["do_con1_fem3_ch1_1"], "duration_ns": 9500}]},
   ],
   "clock_rate_hz": 100000.0,     # 1e9 / body_ns of a for-loop that only plays one DO element and waits; else None
 }
 ```
 
-`body_ns`/`duration_ns` are `None` where not static (`if`/`while` bodies, variable
-lengths); such nodes get `"static": False`. Service methods: `get_sequence_record(since_id=None)`
-as in §4, and `get_job_status()` -> `{"id", "running": bool, "status": str}`.
+`body_ns`/`duration_ns` are `None` where not static (hardware counting/capture gates,
+which have processing gaps); such nodes get `"static": False`. Other ops: `measure`
+(MW readout, raw ADC), `align`, `update_freq`; `for` nodes also come from `loop_start()`
+and `pulse_train()`. Service methods: `get_sequence_record(since_id=None)`
+as in §4, and `get_job_status()` -> `{"id", "running": bool, "status": str}` (lower case) of that record's job.
 
-Also: every `open_qm` in `OPX.py` goes through one helper that passes
-`close_other_machines=False`, so a pylabnet OPX call never closes another program's
-quantum machine.
+Also: every `open_qm` passes `close_other_machines=False` and declares only the FEM slots
+the program uses, so a pylabnet OPX call never closes another program's quantum machine.
 
 ## 7. DataTaker side (pylabnet `scripts/data_center/`)
 

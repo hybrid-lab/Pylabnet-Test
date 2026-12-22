@@ -1,15 +1,25 @@
-"""Minimal OPX1000 QUA hardware config: MW slots 1/2, LF slots 3/4.
+"""The one hardware config of the B167 OPX1000, used by its one driver (OPX1000.py).
 
-No SDK imports, connections, directory creation, or experiment-specific elements.
+Chassis (queried 2026-12-21, QOP 3.8.1): MW-FEMs in slots 1 and 2, LF-FEMs in slots 3
+and 4. No SDK imports, connections, directory creation, or experiment-specific elements.
 See OPX1000_README.md before connecting to hardware.
 """
 
-# Quantum Machines endpoint, separate from Pylabnet RPC addressing.
-qop_ip = "192.168.0.188"  # Set the QM router IP/hostname before execution or simulation.
-cluster_name = "OPX1000_cluster"  # Set the actual cluster name if required by your setup.
+# Quantum Machines endpoint, separate from Pylabnet RPC addressing. No cluster name:
+# the gateway connects without one (and rejects "Cluster_1").
+qop_ip = "192.168.0.188"
+cluster_name = None
 
 default_controller = "con1"
-default_fem_slot = 3
+
+# What each slot is for. Jobs claim whole slots (see OPX1000.ModuleLock), so jobs for
+# different roles can run side by side, but two jobs can't share a slot.
+ATOM_CLOCK_SLOT = 3   # LF-FEM: digital output 1 = clock to the NI cards (atoms-circuits-scripts)
+SNSPD_SLOT = 4        # LF-FEM: inputs 1-2 = SNSPD pulses (photon counting, time tagging)
+XBAND_MW_SLOT = 1     # MW-FEM: X-band qubit drive and readout
+MMWAVE_MW_SLOT = 2    # MW-FEM: outputs 6/7 = I/Q to the mm-wave upconverter, input 1 = downconverter
+
+default_fem_slot = ATOM_CLOCK_SLOT  # LF slot used when a call names none
 default_length = 100  # ns
 default_frequency = 0.0  # MHz; zero produces an unmodulated/DC envelope.
 default_amplitude = 0.1  # V into a 50-ohm load
@@ -100,6 +110,8 @@ def make_config():
                 }
                 for port in range(1, 9)
             },
+            # Digital outputs (Driver.create_new_do_elem); low unless a pulse plays.
+            "digital_outputs": {port: {} for port in range(1, 9)},
         }
 
     return {

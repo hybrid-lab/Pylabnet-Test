@@ -1,4 +1,8 @@
-"""Pylabnet RPC interface for the finite LF-FEM OPX1000 driver.
+"""Pylabnet RPC interface for the OPX1000 driver (hardware/quantum_machines/OPX1000.py).
+
+Served under two device keys, both by this module: "OPX1000" and "OPX" (the
+data_taker key OPX_OPX of the atom experiments; network/client_server/OPX.py
+re-exports this module).
 
 Several people can use one OPX1000 server at once. Each client connection gets
 its own driver session: its own sequence stack, QM, job and results. A job
@@ -13,6 +17,7 @@ QM job/program objects never leave the server.
 
 import pickle
 import threading
+import time
 
 from pylabnet.hardware.quantum_machines import OPX1000Config as defaults
 from pylabnet.network.core.client_base import ClientBase
@@ -20,20 +25,23 @@ from pylabnet.network.core.service_base import ServiceBase
 
 
 class Sessions:
-    """Makes one driver per client connection; all share one ModuleLock.
+    """Makes one driver per client connection; all share one ModuleLock and one
+    SequenceLog (so a sequence viewer sees what another client submitted).
 
-    driver_factory(module_lock=..., owner=...) must return a new Driver.
+    driver_factory(module_lock=..., owner=..., sequence_log=...) must return a new Driver.
     """
 
     def __init__(self, driver_factory):
-        from pylabnet.hardware.quantum_machines.OPX1000 import ModuleLock
+        from pylabnet.hardware.quantum_machines.OPX1000 import ModuleLock, SequenceLog
         self._factory = driver_factory
         self.module_lock = ModuleLock()
+        self.sequence_log = SequenceLog()
         self._drivers = set()
         self._lock = threading.Lock()
 
     def open(self, owner):
-        driver = self._factory(module_lock=self.module_lock, owner=owner)
+        driver = self._factory(module_lock=self.module_lock, owner=owner,
+                               sequence_log=self.sequence_log)
         with self._lock:
             self._drivers.add(driver)
         return driver
@@ -166,8 +174,29 @@ class Service(ServiceBase):
     def exposed_measure_mw(self, element, label, **kwargs):
         return self._module.measure_mw(element, label, **_decode_waveform(kwargs))
 
-    def exposed_halt(self):
-        return self._module.halt()
+    def exposed_halt(self, job_id=None):
+        return self._module.halt(job_id=job_id)
+
+    def exposed_get_job_state(self, job_id):
+        return pickle.dumps(self._module.job_state(job_id))
+
+    def exposed_create_new_do_elem(self, **kwargs):
+        return self._module.create_new_do_elem(**kwargs)
+
+    def exposed_set_digital_voltage(self, **kwargs):
+        return self._module.set_digital_voltage(**kwargs)
+
+    def exposed_for_(self, var_name, start, stop, step=1):
+        # The block object stays on the server; the client's `with` drives it over RPC.
+        return self._module.for_(var_name, start, stop, step)
+
+    # Pickled, as the NI service does: a plain dict would reach the client as a reference
+    # into this server, which breaks once the client's connection is closed.
+    def exposed_get_sequence_record(self, since_id=None):
+        return pickle.dumps(self._module.get_sequence_record(since_id=since_id))
+
+    def exposed_get_job_status(self):
+        return pickle.dumps(self._module.get_job_status())
 
     def exposed_get_program_text(self):
         return self._module.get_program_text()
@@ -248,6 +277,35 @@ class Service(ServiceBase):
             super().close_server()
 
 
+class Job(dict):
+    """What Client.execute returns: {"job_id": str, "simulated": bool}, plus methods
+    that act on that job on the server (it stays there)."""
+
+    def __init__(self, client, info):
+        super().__init__(info)
+        self._client = client
+
+    def get_status(self):
+        """Lower-case job state, e.g. "running" or "done"."""
+        return self._client.get_job_state(self["job_id"])["status"]
+
+    def is_finished(self):
+        return self._client.get_job_state(self["job_id"])["finished"]
+
+    def halt(self):
+        """Stop the job if it still runs; True if it was stopped."""
+        return self._client.halt(job_id=self["job_id"])
+
+    def wait_until(self, state="Done", timeout=None, poll_s=0.1):
+        """Wait (on this PC) until the job has finished; state is accepted for
+        compatibility with QM jobs, any finished state ends the wait."""
+        deadline = None if timeout is None else time.time() + timeout
+        while not self.is_finished():
+            if deadline is not None and time.time() > deadline:
+                raise TimeoutError("OPX job {} still running after {} s".format(self["job_id"], timeout))
+            time.sleep(poll_s)
+
+
 class Client(ClientBase):
     """Experiment-facing methods; host/port identify the Pylabnet server.
 
@@ -293,7 +351,8 @@ class Client(ClientBase):
 
     def execute(self, wait=True, timeout=None, *, simulate=False, duration=4000,
                 loopback=None, loopback_latency_ns=None):
-        """Return {'job_id': str, 'simulated': bool}; the job stays on the server.
+        """Return a Job: {'job_id': str, 'simulated': bool} with get_status(),
+        is_finished(), halt() and wait_until(); the job stays on the server.
 
         A successful submission consumes the stack. For wait=False, poll
         get_status(). timeout is the hardware completion wait in seconds;
@@ -307,9 +366,43 @@ class Client(ClientBase):
             simulation["loopback"] = _pack(loopback)
         if loopback_latency_ns is not None:
             simulation["loopback_latency_ns"] = loopback_latency_ns
-        return pickle.loads(self._service.exposed_execute(
+        return Job(self, pickle.loads(self._service.exposed_execute(
             wait=wait, timeout=timeout, simulate=simulate, duration=duration, **simulation
-        ))
+        )))
+
+    # ---- LF-FEM digital outputs and for_ loops (see the Driver methods of the same names) ----
+    def create_new_do_elem(self, do_channel=None, length=defaults.default_length, delay=0, buffer=0,
+                           *, fem_slot=defaults.default_fem_slot,
+                           controller=defaults.default_controller):
+        """Digital-output element whose "ON" pulse is high for `length` ns."""
+        return self._service.exposed_create_new_do_elem(
+            do_channel=do_channel, length=length, delay=delay, buffer=buffer,
+            fem_slot=fem_slot, controller=controller)
+
+    def set_digital_voltage(self, element=None, pulse="ON", do_channel=None, simulate=False,
+                            length=defaults.default_length, delay=0, buffer=0, *,
+                            fem_slot=defaults.default_fem_slot,
+                            controller=defaults.default_controller):
+        """Queue one digital pulse (of `element`, or of a new one on do_channel)."""
+        return self._service.exposed_set_digital_voltage(
+            element=element, pulse=pulse, do_channel=do_channel, simulate=simulate,
+            length=length, delay=delay, buffer=buffer, fem_slot=fem_slot, controller=controller)
+
+    def for_(self, var_name, start, stop, step=1):
+        """A QUA for-loop, used as `with opx.for_("i", 0, n, 1): ...`."""
+        return self._service.exposed_for_(var_name, start, stop, step)
+
+    def get_sequence_record(self, since_id=None):
+        """The last program run on hardware by any client of this server (see the Driver)."""
+        return pickle.loads(self._service.exposed_get_sequence_record(since_id=since_id))
+
+    def get_job_status(self):
+        """{"id", "running", "status"} of the job of get_sequence_record()."""
+        return pickle.loads(self._service.exposed_get_job_status())
+
+    def get_job_state(self, job_id):
+        """{"status", "finished"} of one of this client's jobs."""
+        return pickle.loads(self._service.exposed_get_job_state(job_id))
 
     # ---- MW-FEM: outputs, readout, loops (see the Driver methods of the same names) ----
     def create_new_mw_elem(self, pulse="const", mw_channel=None, **kwargs):
@@ -348,9 +441,9 @@ class Client(ClientBase):
         return self._service.exposed_measure_mw(element, label, amplitude_scale=_pack(amplitude_scale),
                                                 loop=loop, raw=raw)
 
-    def halt(self):
-        """Stop this client's running hardware job now; True if one was stopped."""
-        return self._service.exposed_halt()
+    def halt(self, job_id=None):
+        """Stop this client's running hardware job (or job job_id) now; True if one was stopped."""
+        return self._service.exposed_halt(job_id=job_id)
 
     def get_program_text(self):
         """The last submitted QUA program as text."""

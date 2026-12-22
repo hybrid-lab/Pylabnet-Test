@@ -1,4 +1,8 @@
-"""Finite LF-FEM analog I/O driver derived from the sequence structure in OPX.py.
+"""The one driver for the B167 OPX1000 (MW-FEMs in slots 1-2, LF-FEMs in slots 3-4).
+
+Every use goes through it: the atom-experiment clock (LF digital outputs), LF analog
+pulses and inputs (SNSPD counting), and MW-FEM drive and readout (X-band, mm-wave).
+Programs are built as a stack: build_stack(), queue operations, execute().
 
 Config/stack creation needs only Python's standard library. QUA program building
 and execution import qm-qua lazily. No connection is made by the constructor.
@@ -6,15 +10,28 @@ and execution import qm-qua lazily. No connection is made by the constructor.
 
 from collections import defaultdict
 from copy import deepcopy
-from math import exp, hypot, isfinite, log10
-from numbers import Integral
+import hashlib
+import json
+from math import ceil, exp, hypot, isfinite, log10
+from numbers import Integral, Real
 import threading
 import time
 
 from . import OPX1000Config as opx_cfg
 
-# QM job states after which the job will never run again.
-_FINISHED_JOB_STATES = ("Done", "Canceled", "Error")
+# QM job states after which the job will never run again (lower case), plus the names
+# other job objects use (e.g. the data-center simulation's).
+_FINISHED_STATE_NAMES = {"done", "canceled", "cancelled", "error", "completed", "halted", "stopped"}
+_JOBS_KEPT = 20  # past jobs per session that job_state()/halt() can still look up by id
+
+
+def _state_name(status):
+    """'Running', JobStatus.RUNNING, 'running' -> 'running'."""
+    return str(status).rsplit(".", 1)[-1].lower()
+
+
+def _job_finished(job):
+    return _state_name(job.get_status()) in _FINISHED_STATE_NAMES
 
 
 class ModuleBusyError(RuntimeError):
@@ -71,6 +88,28 @@ class ModuleLock:
         """Return {(controller, slot): {"owner": str, "since": epoch seconds}}."""
         with self._lock:
             return {m: {"owner": held[1], "since": held[2]} for m, held in self._holders.items()}
+
+
+class SequenceLog:
+    """The record of the last program run on hardware, and its job, for the sequence viewer.
+
+    Shared by every session of one server (like ModuleLock), so a viewer connected as its
+    own client sees what an experiment script submitted through another.
+    """
+
+    def __init__(self):
+        self._lock = threading.Lock()
+        self._record = None
+        self._job = None
+
+    def store(self, record, job):
+        with self._lock:
+            self._record, self._job = record, job
+
+    def latest(self):
+        """(record, job) of the last hardware submission; (None, None) before any."""
+        with self._lock:
+            return self._record, self._job
 
 
 def _integer(value, name, minimum=1):
@@ -236,7 +275,7 @@ class _CaptureReader:
     def _collect(self):
         np = self._np
         status = self.job.get_status()
-        finished = status in _FINISHED_JOB_STATES  # read first: then the counts are final
+        finished = _state_name(status) in _FINISHED_STATE_NAMES  # read first: then the counts are final
         if finished and not self._settled:
             # Results can still be on their way to the server just after the job ends.
             self.job.result_handles.wait_for_all_values(timeout=10)
@@ -308,20 +347,57 @@ class _CaptureReader:
         return update
 
 
+def _clock_rate(nodes, elements):
+    """1e9 / body_ns of the first for-loop whose body only plays one digital-output element
+    and waits on it (a clock), else None."""
+    for node in nodes:
+        if node["op"] == "for" and node.get("body_ns"):
+            body = node["body"]
+            plays = {n["element"] for n in body if n["op"] == "play"}
+            if (len(plays) == 1 and elements[next(iter(plays))]["kind"] == "do"
+                    and all(n["op"] in ("play", "wait") and set(n.get("elements", plays)) == plays
+                            for n in body)):
+                return 1e9 / node["body_ns"]
+        rate = _clock_rate(node.get("body", []), elements)
+        if rate:
+            return rate
+    return None
+
+
+class _ForBlock:
+    """What Driver.for_ returns: leaving its `with` block ends the loop.
+
+    Plain __enter__/__exit__ methods, so it also works through Pylabnet RPC."""
+
+    def __init__(self, driver, var_name):
+        self._driver, self._var_name = driver, var_name
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc_value, traceback):
+        self._driver._end_for(self._var_name)
+        return False
+
+
 class Driver:
     def __init__(
         self, device_name="OPX1000", logger=None, dummy=False, *,
         qop_ip=None, cluster_name=None, hardware_config=None, mw_output_limits=None,
-        module_lock=None, owner=None,
+        module_lock=None, owner=None, sequence_log=None,
     ):
         """mw_output_limits: MW safety allowlist; defaults to OPX1000Config's.
         A hardware_config that breaks MW safety limits is rejected here.
         module_lock: ModuleLock shared with other sessions (the server passes one);
         owner: label shown to others when this session holds a module.
+        sequence_log: SequenceLog shared with other sessions (the server passes one).
         """
         self.dev = device_name
         self.owner = device_name if owner is None else owner
         self._module_lock = ModuleLock() if module_lock is None else module_lock
+        self._sequence_log = SequenceLog() if sequence_log is None else sequence_log
+        self._jobs = {}  # job id -> job, this session's last _JOBS_KEPT submissions
+        self._pending_record = None  # record of the program being submitted right now
         self._lock = threading.RLock()  # guards QM/job state against other sessions
         self._hw_job = None
         self._cached_results = None
@@ -353,7 +429,8 @@ class Driver:
         self._result_job = None
         self._capture_readers = {}
         self._loops = {}  # label -> {"count", "average"} of this stack's loops
-        self._open_loops = []
+        self._for_vars = {}  # for_() variable name -> int or "fixed"
+        self._blocks = []  # open loop_start()/for_() blocks, innermost last: (kind, label)
         self._job_simulated = False
         self._last_program = None  # (QUA program, config) of the last submission
 
@@ -369,8 +446,14 @@ class Driver:
         self.stack = []
         self._result_specs = {}
         self._loops = {}
-        self._open_loops = []
+        self._for_vars = {}
+        self._blocks = []
         self.adding_to_stack = True
+
+    @property
+    def _open_loops(self):
+        """Labels of the open loop_start() loops, innermost last."""
+        return [label for kind, label in self._blocks if kind == "loop"]
 
     def _require_stack(self):
         if not self.adding_to_stack:
@@ -528,6 +611,127 @@ class Driver:
         )
         self.stack.append(("pulse_train", element, pulse_count, gap // 4))
         return element
+
+    # ------------------------------------------------------------------
+    # LF-FEM digital outputs (e.g. the clock of the atom experiments, slot 3 DO1).
+    # ------------------------------------------------------------------
+    def create_new_do_elem(
+        self, do_channel=None, length=opx_cfg.default_length, delay=0, buffer=0, *,
+        fem_slot=opx_cfg.default_fem_slot, controller=opx_cfg.default_controller,
+    ):
+        """Create a digital-output element; return its unique name.
+
+        Its one operation, "ON", holds LF digital output do_channel (1-8) of fem_slot
+        high for `length` ns (>= 16, a multiple of 4). delay: ns the output is shifted
+        later; buffer: ns added before and after the high time (both >= 0).
+        """
+        channel = _integer(do_channel, "do_channel")
+        slot = _integer(fem_slot, "fem_slot")
+        length = _duration_ns(length)
+        delay = _integer(delay, "delay", minimum=0)
+        buffer = _integer(buffer, "buffer", minimum=0)
+        try:
+            control = self.config["controllers"][controller]
+            fem = control["fems"][slot]
+        except KeyError:
+            raise ValueError("Unknown controller/FEM: {} slot {}".format(controller, slot)) from None
+        if control.get("type") != "opx1000" or fem.get("type") != "LF":
+            raise ValueError("Digital outputs are supported on OPX1000 LF-FEM slots only")
+        if channel not in fem.get("digital_outputs", {}):
+            raise ValueError("do_channel must select a configured LF digital output 1-8")
+        markers = self.config.setdefault("digital_waveforms", {})
+        if markers.get("ON", {"samples": [(1, 0)]}) != {"samples": [(1, 0)]}:
+            raise ValueError("Digital waveform 'ON' has conflicting contents")
+        markers["ON"] = {"samples": [(1, 0)]}  # high for the whole pulse
+        key = ("do", controller, slot, channel)
+        while True:
+            self.elem_counters[key] += 1
+            name = "do_{}_fem{}_ch{}_{}".format(controller, slot, channel, self.elem_counters[key])
+            if name not in self.config["elements"] and name + "_pulse" not in self.config["pulses"]:
+                break
+        self.config["elements"][name] = {
+            "digitalInputs": {"marker": {"port": (controller, slot, channel),
+                                         "delay": delay, "buffer": buffer}},
+            "operations": {"ON": name + "_pulse"},
+        }
+        self.config["pulses"][name + "_pulse"] = {
+            "operation": "control", "length": length, "digital_marker": "ON",
+        }
+        self.elems.append(name)
+        return name
+
+    def set_digital_voltage(
+        self, element=None, pulse="ON", do_channel=None, simulate=False,
+        length=opx_cfg.default_length, delay=0, buffer=0, *,
+        fem_slot=opx_cfg.default_fem_slot, controller=opx_cfg.default_controller,
+    ):
+        """Queue ONE digital pulse; return its element name.
+
+        An existing element plays its own "ON" pulse (the other arguments are then
+        unused). With element=None a new one is made with create_new_do_elem.
+        simulate: kept for older scripts, must be False; use execute(simulate=True).
+        """
+        self._require_stack()
+        if simulate:
+            raise ValueError("set_digital_voltage(simulate=True) is not supported: "
+                             "queue the pulse, then execute(simulate=True)")
+        if element is None:
+            element = self.create_new_do_elem(
+                do_channel=do_channel, length=length, delay=delay, buffer=buffer,
+                fem_slot=fem_slot, controller=controller)
+        config = self.config["elements"].get(element)
+        if config is None or "digitalInputs" not in config:
+            raise ValueError("Unknown digital-output element: {}".format(element))
+        pulse = "ON" if pulse is None else pulse
+        if pulse not in config["operations"]:
+            raise ValueError("Element has no operation named {}".format(pulse))
+        self.stack.append(("play", element, pulse))
+        return element
+
+    # ------------------------------------------------------------------
+    # for_(): a QUA for-loop over a named variable, used as a context manager:
+    #     with opx.for_("i", 0, n, 1):
+    #         ...
+    # loop_start()/loop_end() (below) is the loop to use around MW measurements:
+    # it shapes and averages their results; for_() is for timing (clocks, repeats).
+    # ------------------------------------------------------------------
+    def for_(self, var_name, start, stop, step=1):
+        """Open a QUA loop: var_name = start, start + step, ... while it is before stop.
+
+        Returns a context manager; the loop ends when its `with` block does. Values
+        are integers (or numbers, making the variable fixed-point); step may be
+        negative but not 0. Loops nest; a name may be reused by loops that don't nest.
+        """
+        self._require_stack()
+        if not isinstance(var_name, str) or not var_name.isidentifier():
+            raise ValueError("for_ variable name must be an identifier")
+        if var_name in self._loops:
+            raise ValueError("for_ variable {!r} is already a loop_start() label".format(var_name))
+        if any(label == var_name for _, label in self._blocks):
+            raise ValueError("for_ variable {!r} is already used by an enclosing loop".format(var_name))
+        values = []
+        for value, name in ((start, "start"), (stop, "stop"), (step, "step")):
+            if isinstance(value, bool) or not isinstance(value, Real) or not isfinite(value):
+                raise ValueError("for_ {} must be a finite number".format(name))
+            values.append(value)
+        start, stop, step = values
+        if step == 0:
+            raise ValueError("for_ step must not be 0")
+        kind = int if all(isinstance(v, Integral) for v in values) else "fixed"
+        if kind is int and max(abs(start), abs(stop), abs(start + step)) > 2**31 - 1:
+            raise ValueError("for_ values exceed the QUA integer range")
+        if self._for_vars.setdefault(var_name, kind) != kind:
+            raise ValueError("for_ variable {!r} is used both as an integer and a fixed-point "
+                             "number".format(var_name))
+        self._blocks.append(("for", var_name))
+        self.stack.append(("for_start", var_name, start, stop, step))
+        return _ForBlock(self, var_name)
+
+    def _end_for(self, var_name):
+        if not self._blocks or self._blocks[-1] != ("for", var_name):
+            raise RuntimeError("for_({!r}) ended while an inner loop is still open".format(var_name))
+        self._blocks.pop()
+        self.stack.append(("for_end", var_name))
 
     # ------------------------------------------------------------------
     # MW-FEM output. Everything is checked twice: when an element is created,
@@ -752,6 +956,7 @@ class Driver:
             refs.extend(element.get("outputs", {}).values())
             mix = element.get("mixInputs", {})
             refs.extend(mix.get(key) for key in ("I", "Q"))
+            refs.extend(marker.get("port") for marker in element.get("digitalInputs", {}).values())
             if any(is_mw(ref) for ref in refs):
                 raise ValueError("Element {}: MW-FEM ports may only be used via MWInput".format(name))
             if "MWInput" not in element:
@@ -1029,17 +1234,21 @@ class Driver:
             label = "loop{}".format(len(self._loops))
         if not isinstance(label, str) or not label.isidentifier() or label in self._loops:
             raise ValueError("Loop label must be a new identifier")
+        if label in self._for_vars:
+            raise ValueError("Loop label {!r} is already a for_() variable".format(label))
         self._loops[label] = {"count": count, "average": bool(average)}
-        self._open_loops.append(label)
+        self._blocks.append(("loop", label))
         self.stack.append(("loop_start", label, count))
         return label
 
     def loop_end(self):
         """Close the innermost open loop."""
         self._require_stack()
-        if not self._open_loops:
-            raise RuntimeError("No open loop to end")
-        self.stack.append(("loop_end", self._open_loops.pop()))
+        if not self._blocks or self._blocks[-1][0] != "loop":
+            raise RuntimeError("No open loop_start() loop to end" + (
+                " (the innermost block is for_({!r}))".format(self._blocks[-1][1])
+                if self._blocks else ""))
+        self.stack.append(("loop_end", self._blocks.pop()[1]))
 
     def _per_iteration(self, values, loop, name, convert):
         """A constant (loop None) or a list with one value per iteration of the open loop."""
@@ -1114,6 +1323,9 @@ class Driver:
         only the averaging loop. Each label is measured at one place in the stack.
         """
         self._check_result_label(label, in_loop=True)
+        if any(kind != "loop" for kind, _ in self._blocks):
+            raise ValueError("measure_mw cannot be inside a for_() loop: use loop_start(), "
+                             "which also shapes the results")
         config = self._mw_element(element, readout=True)
         if loop is not None and raw:
             raise ValueError("A raw trace takes one constant amplitude_scale")
@@ -1195,8 +1407,8 @@ class Driver:
         return name, channel, output
 
     def _require_no_loop(self, what):
-        if self._open_loops:
-            raise ValueError("{} cannot be queued inside a loop_start() loop".format(what))
+        if self._blocks:
+            raise ValueError("{} cannot be queued inside a loop_start() or for_() loop".format(what))
 
     def _check_result_label(self, label, in_loop=False):
         self._require_stack()
@@ -1448,6 +1660,8 @@ class Driver:
         """Declare, before any statement, the loop counters, the per-iteration value
         arrays and the measurement variables/streams of the MW operations."""
         self._qua_loop_vars = {label: qua.declare(int) for label in self._loops}
+        self._qua_for_vars = {name: qua.declare(int if kind is int else qua.fixed)
+                              for name, kind in self._for_vars.items()}
         self._qua_arrays = {}
         self._qua_mw = {}
         for k, op in enumerate(self.stack):
@@ -1478,6 +1692,7 @@ class Driver:
 
     def _emit_stack(self, qua):
         open_loops = {}
+        open_fors = []
         for k, op in enumerate(self.stack):
             if op[0] == "play":
                 qua.play(op[2], op[1])
@@ -1492,6 +1707,14 @@ class Driver:
                 open_loops[op[1]] = context
             elif op[0] == "loop_end":
                 open_loops.pop(op[1]).__exit__(None, None, None)
+            elif op[0] == "for_start":
+                _, name, start, stop, step = op
+                var = self._qua_for_vars[name]
+                context = qua.for_(var, start, var < stop if step > 0 else var > stop, var + step)
+                context.__enter__()
+                open_fors.append(context)
+            elif op[0] == "for_end":
+                open_fors.pop().__exit__(None, None, None)
             elif op[0] == "mw_frequency":
                 qua.update_frequency(op[1], self._qua_value(k, op[2], op[3]))
             elif op[0] == "mw_play":
@@ -1598,8 +1821,9 @@ class Driver:
         if not any(op[0] in ("play", "pulse_train", "measure_adc", "count_adc", "capture_adc",
                              "mw_play", "mw_measure") for op in self.stack):
             raise RuntimeError("Queue at least one pulse or acquisition before building a program")
-        if self._open_loops:
-            raise RuntimeError("Close every loop with loop_end() first: open {}".format(self._open_loops))
+        if self._blocks:
+            raise RuntimeError("Close every loop first (loop_end(), or leave the for_() block): "
+                               "open {}".format([label for _, label in self._blocks]))
         # Last line of defense before anything can reach hardware or the simulator.
         self._check_mw_safety(self.config)
         for op in self.stack:
@@ -1704,13 +1928,22 @@ class Driver:
         if loopback and not simulate:
             raise ValueError("loopback applies to simulations only")
         sequence = self.build_program()
+        record = None if simulate else self._try_build_record()
         with self._lock:
             if simulate:
                 options = {k: v for k, v in (("loopback", loopback),
                                              ("loopback_latency_ns", loopback_latency_ns)) if v is not None}
                 job = self._simulate(sequence, duration=duration, **options)
             else:
-                job = self._run_on_hardware(sequence)
+                self._pending_record = record
+                try:
+                    job = self._run_on_hardware(sequence)
+                finally:
+                    self._pending_record = None
+                self._sequence_log.store(record, job)
+            self._jobs[str(job.id)] = job
+            while len(self._jobs) > _JOBS_KEPT:
+                del self._jobs[next(iter(self._jobs))]
             self.job = job
             self._job_simulated = bool(simulate)
             self._last_program = (sequence, deepcopy(self.config))
@@ -1735,6 +1968,7 @@ class Driver:
             refs.extend(element.get("mixInputs", {}).get(k) for k in ("I", "Q"))
             for key in ("singleInputCollection", "multipleInputs"):
                 refs.extend(element.get(key, {}).get("inputs", {}).values())
+            refs.extend(marker.get("port") for marker in element.get("digitalInputs", {}).values())
         modules = set()
         for ref in refs:
             if ref is None:
@@ -1805,7 +2039,7 @@ class Driver:
         try:
             job = self._hw_job
             if self.qm is not None and job is not None:
-                if job.get_status() not in _FINISHED_JOB_STATES:
+                if not _job_finished(job):
                     return False
                 if (job is self._result_job and self._last_result_specs
                         and self._cached_results is None):
@@ -1828,15 +2062,169 @@ class Driver:
         """Who holds which module, across every session sharing this lock."""
         return self._module_lock.usage()
 
-    def halt(self):
+    def halt(self, job_id=None):
         """Stop this session's hardware job now, if it is still running; return True
-        if one was stopped. Its QM and the results it saved so far are kept."""
+        if one was stopped. Its QM and the results it saved so far are kept.
+        job_id: stop that job of this session instead (a no-op once it has finished)."""
         with self._lock:
-            job = self._hw_job
-            if job is None or job.get_status() in _FINISHED_JOB_STATES:
+            job = self._hw_job if job_id is None else self._job_by_id(job_id)
+            if job is None or _job_finished(job):
                 return False
             job.halt()
             return True
+
+    def _job_by_id(self, job_id):
+        job = self._jobs.get(str(job_id))
+        if job is None:
+            raise ValueError("No job {} in this session (only its last {} are kept)".format(
+                job_id, _JOBS_KEPT))
+        return job
+
+    def job_state(self, job_id):
+        """{"status": lower-case state, "finished": bool} of one of this session's jobs."""
+        with self._lock:
+            job = self._job_by_id(job_id)
+        status = _state_name(job.get_status())
+        return {"status": status, "finished": status in _FINISHED_STATE_NAMES}
+
+    # ------------------------------------------------------------------
+    # Sequence record, for the sequence viewer (scripts/data_center/sequence_viewer.py):
+    # the last program run on hardware by ANY session of this server, as a tree of
+    # nodes with durations in ns, the elements it uses, and the clock rate it plays.
+    # ------------------------------------------------------------------
+    def get_sequence_record(self, since_id=None):
+        """The record of the last hardware execute(), or None if there is none or its id
+        is `since_id`."""
+        record, _ = self._sequence_log.latest()
+        return None if record is None or record["id"] == since_id else deepcopy(record)
+
+    def get_job_status(self):
+        """{"id", "running", "status"} of the job of that record; status is "none"
+        before any job."""
+        _, job = self._sequence_log.latest()
+        if job is None:
+            return {"id": None, "running": False, "status": "none"}
+        try:
+            status = _state_name(job.get_status())
+        except Exception as exc:
+            if self.log is not None:
+                self.log.warn("Could not read the OPX job status: {}".format(exc))
+            status = "unknown"
+        return {"id": str(job.id), "running": status == "running", "status": status}
+
+    def _try_build_record(self):
+        """The record of the current stack; a failure is logged and never stops execute()."""
+        try:
+            return self._build_record()
+        except Exception as exc:
+            if self.log is not None:
+                self.log.warn("Could not build the OPX sequence record: {}".format(exc))
+            return None
+
+    def _element_info(self, name):
+        config = self.config["elements"][name]
+        if "digitalInputs" in config:
+            kind, port = "do", next(iter(config["digitalInputs"].values()))["port"]
+        elif "MWInput" in config:
+            kind, port = "mw", config["MWInput"]["port"]
+        elif "singleInput" in config:
+            kind, port = "ao", config["singleInput"]["port"]
+        else:
+            kind, port = "ai", next(iter(config["outputs"].values()))
+        return {"kind": kind, "slot": port[1], "port": port[2]}
+
+    def _build_record(self):
+        tree = [[]]
+        for op in self.stack:  # flat stack -> tree: (op, children or None)
+            if op[0] in ("loop_start", "for_start"):
+                node = (op, [])
+                tree[-1].append(node)
+                tree.append(node[1])
+            elif op[0] in ("loop_end", "for_end"):
+                tree.pop()
+            else:
+                tree[-1].append((op, None))
+        used = {op[1] for op in self.stack if op[0] in (
+            "play", "mw_play", "mw_measure", "mw_frequency", "measure_adc", "count_adc",
+            "capture_adc", "pulse_train")}
+        for op in self.stack:
+            if op[0] == "wait":
+                used.update(op[2])
+            elif op[0] == "align":
+                used.update(op[1])
+        elements = {name: self._element_info(name) for name in sorted(used)}
+        program, _ = self._record_nodes(tree[0], sorted(used))
+        record = {
+            "source": "opx",
+            "submitted_at": time.time(),
+            "elements": elements,
+            "program": program,
+            "clock_rate_hz": _clock_rate(program, elements),
+        }
+        record["id"] = hashlib.sha1(json.dumps(
+            [elements, program], sort_keys=True, default=str).encode()).hexdigest()[:12]
+        return record
+
+    def _pulse_ns(self, element, operation):
+        return self.config["pulses"][self.config["elements"][element]["operations"][operation]]["length"]
+
+    def _record_nodes(self, items, all_elements):
+        """Record nodes of `items`, and the ns each element is busy (None unless static)."""
+        nodes = []
+        busy = defaultdict(int)
+        static = True
+        for op, children in items:
+            kind, node, spent = op[0], None, {}
+            if kind in ("play", "mw_play"):
+                length = self._pulse_ns(op[1], op[2])
+                node = {"op": "play", "element": op[1], "duration_ns": length, "pulse": op[2]}
+                spent = {op[1]: length}
+            elif kind in ("mw_measure", "measure_adc"):
+                length = self._pulse_ns(op[1], "readout")
+                node = {"op": "measure", "element": op[1], "duration_ns": length}
+                spent = {op[1]: length}
+            elif kind in ("count_adc", "capture_adc"):
+                # Back-to-back gates with processing gaps between them: no static length.
+                node = {"op": "measure", "element": op[1], "duration_ns": None, "static": False}
+            elif kind == "pulse_train":
+                _, element, count, gap_cycles = op
+                length = self._pulse_ns(element, "const")
+                body = [{"op": "play", "element": element, "duration_ns": length, "pulse": "const"}]
+                if gap_cycles:
+                    body.append({"op": "wait", "elements": [element], "duration_ns": gap_cycles * 4})
+                period = length + gap_cycles * 4
+                node = {"op": "for", "var": None, "count": count, "body": body, "body_ns": period}
+                spent = {element: count * period}
+            elif kind == "wait":
+                ns = op[1] * 4  # stored as 4 ns clock cycles; no elements means all of them
+                node = {"op": "wait", "elements": list(op[2] or all_elements), "duration_ns": ns}
+                spent = {e: ns for e in node["elements"]}
+            elif kind == "align":
+                node = {"op": "align", "elements": list(op[1] or all_elements)}
+                latest = max([busy[e] for e in node["elements"]], default=0)
+                spent = {e: latest - busy[e] for e in node["elements"]}
+            elif kind == "mw_frequency":
+                node = {"op": "update_freq", "element": op[1]}
+            elif kind in ("loop_start", "for_start"):
+                body, body_busy = self._record_nodes(children, all_elements)
+                if kind == "loop_start":
+                    var, count = op[1], op[2]
+                else:
+                    _, var, start, stop, step = op
+                    count = max(0, ceil((stop - start) / step))
+                node = {"op": "for", "var": var, "count": count, "body": body,
+                        "body_ns": None if body_busy is None else max(body_busy.values(), default=0)}
+                if body_busy is None:
+                    node["static"] = False
+                else:
+                    spent = {e: count * t for e, t in body_busy.items()}
+            if node is None:
+                continue
+            nodes.append(node)
+            static = static and node.get("static", True)
+            for e, t in spent.items():
+                busy[e] += t
+        return nodes, (busy if static else None)
 
     def get_program_text(self):
         """The last submitted QUA program as Python text (qm.generate_qua_script)."""

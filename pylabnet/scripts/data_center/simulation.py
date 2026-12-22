@@ -486,30 +486,9 @@ def simulated_ni_module(hardware):
 # OPX
 # -----------------------------
 
-def stand_in_qualang_tools():
-    """ OPX.py imports qualang_tools at once, for unit constants and a waveform helper only.
-    Where the package is not installed, stand-ins make the driver importable. """
-    if 'qualang_tools' in sys.modules or importlib.util.find_spec('qualang_tools') is not None:
-        return
-
-    class _Units:
-        def __init__(self, coerce_to_integer=False):
-            pass
-
-        def __getattr__(self, name):
-            return 1
-
-    for name, attrs in (('qualang_tools', {}), ('qualang_tools.config', {}),
-                        ('qualang_tools.config.waveform_tools', {'drag_gaussian_pulse_waveforms': mock.Mock()}),
-                        ('qualang_tools.units', {'unit': _Units})):
-        sys.modules[name] = types.ModuleType(name)
-        vars(sys.modules[name]).update(attrs)
-
-
 def opx_module():
-    """ pylabnet/hardware/quantum_machines/OPX.py """
-    stand_in_qualang_tools()
-    return importlib.import_module('pylabnet.hardware.quantum_machines.OPX')
+    """ pylabnet/hardware/quantum_machines/OPX1000.py, the one OPX driver """
+    return importlib.import_module('pylabnet.hardware.quantum_machines.OPX1000')
 
 
 def _clock_edges(record):
@@ -568,18 +547,15 @@ def simulated_opx(clock, log=None):
     """ The real OPX Driver with its QuantumMachinesManager mocked: execute() gets a SimJob,
     which plays the program's clock on `clock`. Opening a machine halts the job before, as
     qm closes this driver's previous machine. """
-    opx = opx_module()
-    qmm = mock.MagicMock()
-    with mock.patch.object(opx, 'QuantumMachinesManager', return_value=qmm), \
-            mock.patch.object(opx.Driver, '_check_opx1000'):
-        driver = opx.Driver('OPX', logger=log)
+    driver = opx_module().Driver('OPX', logger=log)
+    qmm = driver.qmm = mock.MagicMock()    # the driver connects through this; nothing else is mocked
     jobs = []
 
     def execute(program, *args, **kwargs):
         for job in jobs:
             job.halt()
-        # execute() has just stored the program's record
-        jobs[:] = [SimJob(clock, driver.get_sequence_record())]
+        # execute() holds the program's record while it submits
+        jobs[:] = [SimJob(clock, driver._pending_record)]
         return jobs[0]
 
     qmm.open_qm.return_value.execute.side_effect = execute
@@ -715,9 +691,8 @@ class SimRig:
         """ :param servers: the config's "servers" list ({"type", "config"} each)
         :param channels: ChannelInfo of the config, for the coil monitor readback
         :param log: DataTaker's log, for the simulated drivers' warnings """
-        stand_in_qualang_tools()
         unsupported = [client_name(s) for s in servers
-                       if s['type'] not in ('nidaqmx', 'OPX') and not _is_camera(s['type'])]
+                       if s['type'] not in ('nidaqmx', 'OPX', 'OPX1000') and not _is_camera(s['type'])]
         if unsupported:
             raise SimulationError(f'cannot simulate {", ".join(unsupported)} (only nidaqmx, OPX and camera servers)')
         self.hardware = SimHardware(channels)
@@ -752,7 +727,7 @@ class SimRig:
             if self._ni is None:
                 self._ni = simulated_ni_module(self.hardware)
             return self._ni.Driver(settings['device_id'], logger=self._server_log)
-        if server_type == 'OPX':
+        if server_type in ('OPX', 'OPX1000'):
             return simulated_opx(self.hardware.clock, self._server_log)
         settings = load_device_config(server_type, config, LogHandler()) or {}
         return SimCamera(settings.get('name', f'{server_type} {config}'), server_type.split('_')[0],
