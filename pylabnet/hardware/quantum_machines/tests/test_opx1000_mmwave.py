@@ -90,6 +90,30 @@ class PairTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.d.create_new_mw_iq_pair(I_CH, Q_CH, pulse="gauss", readout_input=INPUT, **pair_kwargs())
 
+    def test_refused_pair_operations_queue_nothing(self):
+        pair = self.d.create_new_mw_iq_pair(I_CH, Q_CH, readout_input=INPUT, time_of_flight=400,
+                                            **pair_kwargs())
+        self.d.loop_start(3, label="f")
+        before = list(self.d.stack)
+        with self.assertRaisesRegex(ValueError, "list"):  # one value, but loop= given
+            self.d.measure_mw(pair, "cavity", amplitude_scale=0.5, loop="f")
+        with self.assertRaisesRegex(ValueError, "list"):
+            self.d.set_mw_frequency(pair, 40e6, loop="f")
+        with self.d.for_("i", 0, 2):
+            with self.assertRaisesRegex(ValueError, "for_"):
+                self.d.measure_mw(pair, "cavity")
+        self.assertEqual(self.d.stack, before + [("for_start", "i", 0, 2, 1), ("for_end", "i")])
+        self.assertNotIn("cavity", self.d._result_specs)
+
+    def test_server_creates_pairs(self):
+        from unittest.mock import Mock
+        from pylabnet.network.client_server.OPX1000 import Service
+        service = Service()
+        module = Mock()
+        service.assign_module(module)
+        service.exposed_create_new_mw_iq_pair(i_channel=I_CH, q_channel=Q_CH, fem_slot=SLOT)
+        module.create_new_mw_iq_pair.assert_called_once_with(i_channel=I_CH, q_channel=Q_CH, fem_slot=SLOT)
+
     def test_shipped_config_does_not_enable_the_mm_wave_ports(self):
         d = OPX1000.Driver("opx")
         d.build_stack()

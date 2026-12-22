@@ -78,7 +78,7 @@ _PICKLED_ARGUMENTS = ("wave_function", "wave_function_i", "wave_function_q",
 
 
 def _decode_waveform(kwargs):
-    """Materialize pickled arguments (waveform samples, value lists) locally."""
+    """Unpickle the arguments the client pickled (waveform samples, value lists)."""
     for name in _PICKLED_ARGUMENTS:
         if isinstance(kwargs.get(name), bytes):
             kwargs[name] = pickle.loads(kwargs[name])
@@ -86,7 +86,10 @@ def _decode_waveform(kwargs):
 
 
 def _pack(value):
-    """Pickle a list/tuple argument for the trip to the server; pass anything else."""
+    """Pickle a list/tuple (or numpy array) argument for the trip to the server; pass
+    anything else, with numpy scalars made plain numbers."""
+    if hasattr(value, "tolist"):
+        value = value.tolist()
     if isinstance(value, (list, tuple)):
         return pickle.dumps([list(v) if isinstance(v, (list, tuple)) else v for v in value])
     return value
@@ -163,6 +166,9 @@ class Service(ServiceBase):
     def exposed_create_new_mw_readout_elem(self, **kwargs):
         return self._module.create_new_mw_readout_elem(**kwargs)
 
+    def exposed_create_new_mw_iq_pair(self, **kwargs):
+        return self._module.create_new_mw_iq_pair(**kwargs)
+
     def exposed_loop_start(self, count, label=None, average=False):
         return self._module.loop_start(count, label=label, average=average)
 
@@ -218,15 +224,12 @@ class Service(ServiceBase):
         return self._module.capture_ai_pulses(**kwargs)
 
     def exposed_get_capture_update(self, label="capture"):
-        if self._module.job is not None and self._module.job is self._simulated_job:
-            raise RuntimeError("Capture results require a hardware run")
         return pickle.dumps(self._module.get_capture_update(label=label))
 
     def exposed_get_count_update(self, label="counts"):
         return pickle.dumps(self._module.get_count_update(label=label))
 
     def exposed_get_results(self, timeout=10):
-        # The driver refuses simulated results except the MW kinds a loopback makes.
         return pickle.dumps(self._module.get_results(timeout=timeout))
 
     def exposed_get_status(self):
@@ -316,8 +319,10 @@ class Job(dict):
 class Client(ClientBase):
     """Experiment-facing methods; host/port identify the Pylabnet server.
 
-    Constructor and SSL handling are inherited from ClientBase. Timing,
-    amplitudes and frequencies use the driver units: ns, V and MHz.
+    Constructor and SSL handling are inherited from ClientBase. Arguments and units
+    are the Driver's (hardware/quantum_machines/OPX1000.py): times in ns; LF
+    amplitudes in V and LF frequencies in MHz; MW frequencies in Hz and MW
+    amplitudes as fractions of full scale.
     """
 
     def build_stack(self):
@@ -429,6 +434,12 @@ class Client(ClientBase):
         return self._service.exposed_create_new_mw_readout_elem(
             mw_channel=mw_channel, ai_channel=ai_channel, **kwargs)
 
+    def create_new_mw_iq_pair(self, i_channel=None, q_channel=None, **kwargs):
+        """Two MW outputs driving an external I/Q mixer, used by name like one MW
+        element; keywords as Driver.create_new_mw_iq_pair."""
+        return self._service.exposed_create_new_mw_iq_pair(
+            i_channel=i_channel, q_channel=q_channel, **kwargs)
+
     def loop_start(self, count, *, label=None, average=False):
         """Open a loop on the OPX; return its label. Close it with loop_end()."""
         return self._service.exposed_loop_start(count, label=label, average=average)
@@ -519,7 +530,7 @@ class Client(ClientBase):
         return pickle.loads(self._service.exposed_get_count_update(label=label))
 
     def get_results(self, timeout=10):
-        """Fetch completed ADC/count streams as local dictionaries/lists."""
+        """The last job's results (MW, ADC and count) as plain dictionaries/lists."""
         return pickle.loads(self._service.exposed_get_results(timeout=timeout))
 
     def get_status(self):

@@ -110,6 +110,12 @@ class SequenceTests(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             self.driver.build_program()
 
+    def test_error_inside_for_is_not_masked(self):
+        with self.assertRaises(KeyError):  # not the "inner loop still open" RuntimeError
+            with self.driver.for_("i", 0, 3, 1):
+                self.driver.loop_start(2)
+                raise KeyError("inside")
+
     def test_negative_step_count(self):
         el = self.driver.create_new_do_elem(do_channel=2, length=100)
         with self.driver.for_("n", 10, 0, -3):
@@ -204,8 +210,11 @@ class RpcTests(unittest.TestCase):
         self.assertEqual(self.client.get_job_status()["status"], "canceled")
 
     def test_mw_output_limits_read_only(self):
+        self.assertEqual(self.client.get_mw_output_limits(), OPX1000.opx_cfg.mw_output_limits)
+        window = {"min_frequency_hz": 6.6e9, "max_frequency_hz": 7.4e9, "max_power_dbm": 0}
+        self.service.assign_module(OPX1000.Driver("opx", mw_output_limits={(1, 1): window}))
         limits = self.client.get_mw_output_limits()
-        self.assertEqual(limits, OPX1000.opx_cfg.mw_output_limits)
+        self.assertEqual(limits, {(1, 1): window})
         limits.clear()
         self.assertTrue(self.client.get_mw_output_limits())
 

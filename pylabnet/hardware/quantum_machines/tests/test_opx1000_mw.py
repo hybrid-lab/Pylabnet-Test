@@ -22,12 +22,13 @@ class MwSafetyTests(unittest.TestCase):
         self.assertEqual(self.driver.config, before)
 
     def test_shipped_config_enables_only_the_listed_mw_outputs(self):
-        # Only the X-band readout (slot 1 output 1) and drive (slot 1 output 4) ports are listed.
-        self.assertEqual(set(OPX1000Config.mw_output_limits), {(1, 1), (1, 4)})
+        # Nothing is connected to the MW-FEMs (2026-12-22): no MW output is enabled.
+        self.assertEqual(OPX1000Config.mw_output_limits, {})
         driver = OPX1000.Driver()
         driver.build_stack()
-        with self.assertRaisesRegex(ValueError, "not enabled"):
-            driver.create_new_mw_elem(mw_channel=2, **OK)
+        for channel in (1, 2, 4):
+            with self.assertRaisesRegex(ValueError, "not enabled"):
+                driver.create_new_mw_elem(mw_channel=channel, **OK)
         with self.assertRaisesRegex(ValueError, "not enabled"):
             driver.create_new_mw_elem(mw_channel=1, **dict(OK, fem_slot=2))
         with self.assertRaisesRegex(ValueError, "mw_output_limits"):
@@ -130,7 +131,10 @@ class MwSafetyTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             OPX1000.Driver(hardware_config=config, mw_output_limits=deepcopy(LIMITS))
         with self.assertRaisesRegex(ValueError, "max_power_dbm"):
-            OPX1000.Driver(hardware_config=config)  # shipped limits: port 1 is listed, but at 0 dBm
+            OPX1000.Driver(hardware_config=config,  # port 1 listed, but at 0 dBm
+                           mw_output_limits={(1, 1): dict(LIMITS[(1, 1)], max_power_dbm=0)})
+        with self.assertRaisesRegex(ValueError, "not enabled"):
+            OPX1000.Driver(hardware_config=config)  # shipped limits: port 1 is not listed
         unlisted = OPX1000Config.make_config()
         unlisted["controllers"]["con1"]["fems"][1]["analog_outputs"][2] = {
             "band": 1, "full_scale_power_dbm": -11, "upconverters": {1: {"frequency": 4.2e9}}}

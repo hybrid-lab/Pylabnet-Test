@@ -74,13 +74,17 @@ mw_max_abs_if_hz = 400e6
 # Example (NOT enabled):
 #   (1, 1): {"min_frequency_hz": 4.0e9, "max_frequency_hz": 4.5e9, "max_power_dbm": -20},
 mw_output_limits = {
-    # X-band toolkit (atoms-circuits-scripts, xband_config/wiring.yaml and limits.yaml), MW-FEM slot 1.
+    # 2026-12-22: nothing is connected to the MW-FEMs (only the atom clock, an LF digital
+    # output, is wired), so no MW output is enabled. Add an entry for whatever is connected
+    # (e.g. the scope or spectrum analyzer, with its input rating) before playing MW.
+    #
+    # X-band toolkit (atoms-circuits-scripts, xband_config/wiring.yaml and limits.yaml), MW-FEM
+    # slot 1, when its fridge chain is connected again (0 dBm = limits.yaml port_cap_dbm):
     # Readout, AO1 -> RT attenuator -> diplexer high-pass arm -> fridge: upconverter 7.0 GHz +- 400 MHz IF.
-    # 0 dBm = limits.yaml opx_output.port_cap_dbm (the toolkit's own per-port cap).
-    (1, 1): {"min_frequency_hz": 6.6e9, "max_frequency_hz": 7.4e9, "max_power_dbm": 0},
-    # Qubit drive, AO4 -> LPF -> diplexer low-pass arm -> fridge: upconverters 3.4 GHz (f01) and 3.2 GHz (e->f),
-    # each +- 400 MHz IF. 0 dBm as above.
-    (1, 4): {"min_frequency_hz": 2.8e9, "max_frequency_hz": 3.8e9, "max_power_dbm": 0},
+    # (1, 1): {"min_frequency_hz": 6.6e9, "max_frequency_hz": 7.4e9, "max_power_dbm": 0},
+    # Qubit drive, AO4 -> LPF -> diplexer low-pass arm -> fridge: upconverters 3.4 / 3.2 GHz, +- 400 MHz IF.
+    # (1, 4): {"min_frequency_hz": 2.8e9, "max_frequency_hz": 3.8e9, "max_power_dbm": 0},
+    #
     # mm-wave upconverter (LabShare users/Sandesh/18-mmwave-updown-converter), MW-FEM slot 2:
     # outputs 6 (I) and 7 (Q) -> ZMIQ-653H-E+ I/Q inputs, ~6 GHz (= 41 GHz cavity - 35 GHz LO),
     # band 2; used through Driver.create_new_mw_iq_pair. NOT ENABLED: set max_power_dbm from
