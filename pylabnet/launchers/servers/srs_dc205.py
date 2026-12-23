@@ -19,6 +19,7 @@ def launch(**kwargs):
     if str(config['com_port']).upper().startswith('SET'):
         raise ValueError('Set "com_port" in the srs_dc205 device config (e.g. "COM7")')
     driver = Driver(com_port=config['com_port'], series_resistance_ohm=config['series_resistance_ohm'],
+                    use=config.get('use', 'twpa'),
                     baud=config.get('baud', 115200), logger=logger)
 
     service = Service()
