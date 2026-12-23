@@ -159,14 +159,14 @@ class CaptureDriverTests(unittest.TestCase):
                        {"block_ns": 1000, "bin_ns": 24}, {"threshold_adc": 4000},
                        {"polarity": "Up"}, {"max_tags": 2000}):
             with self.subTest(kwargs=kwargs):
-                args = dict({"ai_channel": 1, "num_blocks": 10}, **kwargs)
+                args = dict({"ai_channel": 1, "num_blocks": 10, "threshold_adc": -300}, **kwargs)
                 with self.assertRaises(ValueError):
                     self.driver.capture_ai_pulses(**args)
                 self.assertEqual(self.driver.config["elements"], {})
 
     @unittest.skipUnless(HAVE_QUA, "needs qm-qua")
     def test_program_builds_with_five_streams(self):
-        self.driver.capture_ai_pulses(1, 10)
+        self.driver.capture_ai_pulses(1, 10, threshold_adc=-300)
         self.driver.build_program()
         self.assertEqual(sorted(self.driver._qua_streams), [
             "capture__bins", "capture__block", "capture__counts", "capture__tags", "capture__ts"])

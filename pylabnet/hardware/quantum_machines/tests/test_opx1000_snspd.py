@@ -2,10 +2,11 @@
 get_count_update reading counts per window while the job runs. The job and its result
 streams are fakes that grow between polls; nothing is contacted."""
 
+import importlib.util
 from pathlib import Path
 import sys
 import unittest
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, patch
 
 import numpy as np
 
@@ -62,7 +63,8 @@ class CountTests(unittest.TestCase):
         self.d.qmm.open_qm.return_value.execute.return_value = self.job
 
     def start(self, n=6, max_tags=100):
-        el = self.d.count_ai_pulses(1, n, window_ns=WINDOW_NS, max_tags=max_tags, label="photons")
+        el = self.d.count_ai_pulses(1, n, window_ns=WINDOW_NS, threshold_adc=-80, max_tags=max_tags,
+                                    label="photons")
         self.d.execute(wait=False)
         return el
 
@@ -72,9 +74,43 @@ class CountTests(unittest.TestCase):
         self.assertEqual(self.d.module_usage().keys(), {("con1", cfg.SNSPD_SLOT)})
 
     def test_long_runs_are_allowed(self):
-        self.d.count_ai_pulses(1, 2**31 - 1, window_ns=WINDOW_NS, label="long")
+        self.d.count_ai_pulses(1, 2**31 - 1, window_ns=WINDOW_NS, threshold_adc=-80, label="long")
         with self.assertRaises(ValueError):
-            self.d.count_ai_pulses(1, 2**31, window_ns=WINDOW_NS, label="too_long")
+            self.d.count_ai_pulses(1, 2**31, window_ns=WINDOW_NS, threshold_adc=-80, label="too_long")
+
+    def tagging(self, **kwargs):
+        return self.d.config["elements"][self.d.count_ai_pulses(1, 2, **kwargs)]["timeTaggingParameters"]
+
+    def test_threshold_must_be_given(self):
+        for call in (self.d.count_ai_pulses, self.d.capture_ai_pulses):
+            with self.assertRaisesRegex(ValueError, "get_ai_voltage"):
+                call(1, 2)
+        self.assertEqual(self.d.config["elements"], {})
+
+    def test_slope_condition_follows_the_polarity(self):
+        off = self.tagging(threshold_adc=-80, label="a")
+        self.assertEqual((off["derivativeThreshold"], off["derivativePolarity"]), (-2048, "Above"))
+        down = self.tagging(threshold_adc=-80, min_slope_adc=25, label="b")
+        self.assertEqual((down["derivativeThreshold"], down["derivativePolarity"]), (-25, "Below"))
+        up = self.tagging(threshold_adc=80, polarity="Above", min_slope_adc=25, label="c")
+        self.assertEqual((up["derivativeThreshold"], up["derivativePolarity"]), (25, "Above"))
+        for bad in (0, -25, 2048):
+            with self.assertRaises(ValueError):
+                self.tagging(threshold_adc=-80, min_slope_adc=bad, label="d")
+
+    @unittest.skipUnless(importlib.util.find_spec("qm"), "qm-qua is not installed")
+    def test_mode_selects_the_tagging_function(self):
+        from qm import qua
+        for kwargs, used, unused in (({}, "high_res", "analog"), ({"mode": "analog"}, "analog", "high_res")):
+            with self.subTest(kwargs=kwargs), \
+                    patch.object(qua.time_tagging, used, wraps=getattr(qua.time_tagging, used)) as want, \
+                    patch.object(qua.time_tagging, unused, wraps=getattr(qua.time_tagging, unused)) as other:
+                self.d.build_stack()
+                self.d.count_ai_pulses(1, 2, threshold_adc=-80, **kwargs)
+                self.d.build_program()
+                self.assertEqual((want.call_count, other.call_count), (1, 0))
+        with self.assertRaises(ValueError):
+            self.d.count_ai_pulses(1, 2, threshold_adc=-80, mode="digital", label="x")
 
     def test_streaming_while_running(self):
         self.start()

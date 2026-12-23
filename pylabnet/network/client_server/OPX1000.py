@@ -492,23 +492,28 @@ class Client(ClientBase):
         )
 
     def count_ai_pulses(
-        self, ai_channel, num_windows, window_ns=1000000, threshold_adc=-500,
-        polarity="Below", max_tags=1024, *, fem_slot=defaults.SNSPD_SLOT,
-        controller=defaults.default_controller, time_of_flight=28, label="counts",
+        self, ai_channel, num_windows, window_ns=1000000, threshold_adc=None,
+        polarity="Below", max_tags=1024, *, mode="high_res", min_slope_adc=None,
+        fem_slot=defaults.SNSPD_SLOT, controller=defaults.default_controller,
+        time_of_flight=defaults.tagging_time_of_flight_ns, label="counts",
     ):
-        """Queue hardware threshold counting (SNSPD slot by default); threshold/polarity
-        use ADC codes. Read it while it runs with get_count_update()."""
+        """Queue hardware threshold counting (SNSPD slot by default). threshold_adc is
+        required, in ADC codes. mode "high_res" counts an SNSPD pulse once; "analog"
+        resolves closer pulses but recounts slow tails unless min_slope_adc is set.
+        See Driver.count_ai_pulses. Read it while it runs with get_count_update()."""
         return self._service.exposed_count_ai_pulses(
             ai_channel=ai_channel, num_windows=num_windows, window_ns=window_ns,
             threshold_adc=threshold_adc, polarity=polarity, max_tags=max_tags,
+            mode=mode, min_slope_adc=min_slope_adc,
             fem_slot=fem_slot, controller=controller, time_of_flight=time_of_flight,
             label=label,
         )
 
     def capture_ai_pulses(
-        self, ai_channel, num_blocks, threshold_adc=-500, polarity="Below", *,
-        block_ns=16000, bin_ns=4, max_tags=64, fem_slot=defaults.SNSPD_SLOT,
-        controller=defaults.default_controller, time_of_flight=28, label="capture",
+        self, ai_channel, num_blocks, threshold_adc=None, polarity="Below", *,
+        block_ns=16000, bin_ns=4, max_tags=64, min_slope_adc=None, fem_slot=defaults.SNSPD_SLOT,
+        controller=defaults.default_controller,
+        time_of_flight=defaults.tagging_time_of_flight_ns, label="capture",
     ):
         """Queue back-to-back blocks that send out a waveform only around pulses.
 
@@ -517,6 +522,7 @@ class Client(ClientBase):
         return self._service.exposed_capture_ai_pulses(
             ai_channel=ai_channel, num_blocks=num_blocks, threshold_adc=threshold_adc,
             polarity=polarity, block_ns=block_ns, bin_ns=bin_ns, max_tags=max_tags,
+            min_slope_adc=min_slope_adc,
             fem_slot=fem_slot, controller=controller, time_of_flight=time_of_flight,
             label=label,
         )

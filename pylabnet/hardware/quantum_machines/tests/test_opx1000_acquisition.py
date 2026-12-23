@@ -68,9 +68,9 @@ class AcquisitionTests(unittest.TestCase):
             lambda: self.driver.get_ai_voltage(1, fem_slot=1),
             lambda: self.driver.get_ai_voltage(1, length=16004),
             lambda: self.driver.get_ai_voltage(1, label="bad__label"),
-            lambda: self.driver.count_ai_pulses(1, 0),
+            lambda: self.driver.count_ai_pulses(1, 0, threshold_adc=-80),
             lambda: self.driver.count_ai_pulses(1, 2, threshold_adc=2048),
-            lambda: self.driver.count_ai_pulses(1, 2, max_tags=65537),
+            lambda: self.driver.count_ai_pulses(1, 2, threshold_adc=-80, max_tags=65537),
         ):
             with self.assertRaises(ValueError):
                 call()
@@ -147,7 +147,7 @@ class AcquisitionTests(unittest.TestCase):
             if kind == "adc":
                 self.driver.get_ai_voltage(2, fem_slot=4)
             elif kind == "counts":
-                self.driver.count_ai_pulses(2, 1000, fem_slot=4)
+                self.driver.count_ai_pulses(2, 1000, threshold_adc=-80, fem_slot=4)
             else:
                 self.driver.pulse_train(1, 1000, 2000, length=1000)
             with patch.object(self.driver, "_get_qmm", side_effect=AssertionError("QOP access")):
@@ -167,12 +167,15 @@ class NewRpcTests(unittest.TestCase):
         try:
             client.build_stack()
             client.get_ai_voltage(2, fem_slot=4)
-            client.count_ai_pulses(2, 100, fem_slot=4, threshold_adc=-200, polarity="Above")
+            client.count_ai_pulses(2, 100, fem_slot=4, threshold_adc=-200, polarity="Above",
+                                   mode="analog", min_slope_adc=25)
             client.pulse_train(1, 100, 2000, length=1000)
             self.assertEqual([op[0] for op in driver.stack], ["measure_adc", "count_adc", "pulse_train"])
             config = client.get_config()
             measurement = config["elements"][driver.stack[1][1]]
             self.assertEqual(measurement["timeTaggingParameters"]["signalThreshold"], -200)
+            self.assertEqual(measurement["timeTaggingParameters"]["derivativeThreshold"], 25)
+            self.assertEqual(driver._result_specs["counts"]["mode"], "analog")
             with self.assertRaises(RuntimeError):
                 client.get_results()
             with patch.object(driver, "get_results", return_value={"trace": {"raw_adc": [1, 2]}}):

@@ -190,6 +190,17 @@ SIMULATED_RESULT_KINDS = ("mw_demod", "mw_raw")
 # tags: min(counts, max_tags) entries per block sent out. bins: num_bins each.
 CAPTURE_STREAMS = ("ts", "block", "counts", "tags", "bins")
 
+# count_ai_pulses modes: the names of qua.time_tagging's functions.
+_TAGGING_MODES = ("high_res", "analog")
+
+
+def _require_threshold(threshold_adc):
+    """No default on purpose: the right value depends on the pulses, and a wrong one
+    silently counts nothing (the old default, -500, did for 50 mV pulses)."""
+    if threshold_adc is None:
+        raise ValueError("Set threshold_adc (ADC codes): take a get_ai_voltage trace and choose "
+                         "about half the pulse height. Positive pulses give negative codes")
+
 
 def _result_handle(job, name, kind="result"):
     handle = job.result_handles.get(name)
@@ -1697,9 +1708,10 @@ class Driver:
     # LF-FEM inputs: raw ADC traces, pulse counting (SNSPD) and pulse capture.
     # ------------------------------------------------------------------
     def _new_ai_element(self, ai_channel, length, fem_slot, controller, time_of_flight,
-                        threshold_adc=None, polarity="Below"):
+                        threshold_adc=None, polarity="Below", min_slope_adc=None):
         """Create an input-only measurement element: no AO or digital port.
-        Return (name, input port, its output name in the element)."""
+        min_slope_adc: see count_ai_pulses. Return (name, input port, its output
+        name in the element)."""
         channel = _integer(ai_channel, "ai_channel")
         slot = _integer(fem_slot, "fem_slot")
         length = _duration_ns(length)
@@ -1718,6 +1730,10 @@ class Driver:
             threshold_adc = _integer(threshold_adc, "threshold_adc", minimum=-2048)
             if threshold_adc > 2047 or polarity not in ("Above", "Below"):
                 raise ValueError("Threshold must be -2048..2047; polarity Above or Below")
+            if min_slope_adc is not None:
+                min_slope_adc = _integer(min_slope_adc, "min_slope_adc")
+                if not 1 <= min_slope_adc <= 2047:
+                    raise ValueError("min_slope_adc must be 1..2047 ADC codes per 0.5 ns, or None")
 
         marker = self._always_on_marker(_ADC_GATE)
         name = self._new_name(("ai", controller, slot, channel),
@@ -1731,8 +1747,12 @@ class Driver:
         if threshold_adc is not None:
             element["timeTaggingParameters"] = {
                 "signalThreshold": threshold_adc, "signalPolarity": polarity,
-                "derivativeThreshold": -2048, "derivativePolarity": "Above",
+                "derivativeThreshold": -2048, "derivativePolarity": "Above",  # always true
             }
+            if min_slope_adc is not None:  # the edge must head past the threshold this fast
+                element["timeTaggingParameters"].update(
+                    derivativeThreshold=min_slope_adc if polarity == "Above" else -min_slope_adc,
+                    derivativePolarity=polarity)
         self.config["elements"][name] = element
         self.config["pulses"][name + "_pulse"] = {
             "operation": "measurement", "length": length, "digital_marker": marker,
@@ -1763,11 +1783,25 @@ class Driver:
         return element
 
     def count_ai_pulses(
-        self, ai_channel, num_windows, window_ns=1000000, threshold_adc=-500,
-        polarity="Below", max_tags=1024, *, fem_slot=opx_cfg.SNSPD_SLOT,
-        controller=opx_cfg.default_controller, time_of_flight=28, label="counts",
+        self, ai_channel, num_windows, window_ns=1000000, threshold_adc=None,
+        polarity="Below", max_tags=1024, *, mode="high_res", min_slope_adc=None,
+        fem_slot=opx_cfg.SNSPD_SLOT, controller=opx_cfg.default_controller,
+        time_of_flight=opx_cfg.tagging_time_of_flight_ns, label="counts",
     ):
         """Queue repeated hardware threshold-counting gates on an LF input.
+
+        mode: how the OPX finds pulses.
+          "high_res" (default): one count, then blind for about 110 ns. The noisy tail
+            of an SNSPD pulse is not counted again, as long as the tail is back past
+            the threshold within those 110 ns.
+          "analog": can count pulses 4 ns apart, but recounts slow tails (1.6-2.9 counts per
+            pulse with a 30 ns decay, 2026-12-22). For such pulses also set min_slope_adc.
+        min_slope_adc: also require the signal to move past the threshold at least this
+          fast (ADC codes per 0.5 ns, positive), so only the leading edge counts. Too
+          low recounts, too high misses small pulses: 20-30 worked for pulses of 166
+          codes with a 2 ns rise. None: no slope condition.
+        threshold_adc: required. The LF input is inverted (a positive pulse gives
+          negative codes), so choose it from a get_ai_voltage trace.
 
         Nominal live time is num_windows * window_ns, excluding gaps. Counts
         and start timestamps are saved per gate. Full tag arrays are flagged:
@@ -1777,6 +1811,9 @@ class Driver:
         get_results(). fem_slot defaults to the SNSPD slot (OPX1000Config.SNSPD_SLOT).
         """
         self._check_result_label(label)
+        _require_threshold(threshold_adc)
+        if mode not in _TAGGING_MODES:
+            raise ValueError("mode must be one of {}".format(", ".join(_TAGGING_MODES)))
         num_windows = _integer(num_windows, "num_windows")
         window_ns = _duration_ns(window_ns)
         max_tags = _integer(max_tags, "max_tags")
@@ -1784,20 +1821,21 @@ class Driver:
             raise ValueError("Limits: 2**31 - 1 windows, 1 second/gate, 65536 tags/gate")
         element, _, output = self._new_ai_element(
             ai_channel, window_ns, fem_slot, controller, time_of_flight,
-            threshold_adc, polarity,
+            threshold_adc, polarity, min_slope_adc,
         )
         self._result_specs[label] = {
             "kind": "counts", "num_windows": num_windows, "window_ns": window_ns,
             "max_tags": max_tags, "threshold_adc": int(threshold_adc),
-            "polarity": polarity,
+            "polarity": polarity, "mode": mode, "min_slope_adc": min_slope_adc,
         }
         self.stack.append(("count_adc", element, output, label))
         return element
 
     def capture_ai_pulses(
-        self, ai_channel, num_blocks, threshold_adc=-500, polarity="Below", *,
-        block_ns=16000, bin_ns=4, max_tags=64, fem_slot=opx_cfg.SNSPD_SLOT,
-        controller=opx_cfg.default_controller, time_of_flight=28, label="capture",
+        self, ai_channel, num_blocks, threshold_adc=None, polarity="Below", *,
+        block_ns=16000, bin_ns=4, max_tags=64, min_slope_adc=None, fem_slot=opx_cfg.SNSPD_SLOT,
+        controller=opx_cfg.default_controller,
+        time_of_flight=opx_cfg.tagging_time_of_flight_ns, label="capture",
     ):
         """Queue back-to-back input blocks that keep a waveform only around pulses.
 
@@ -1808,11 +1846,16 @@ class Driver:
         block's start time is sent out too, so dead time between blocks is
         measured, not assumed. Fetch with get_capture_update() while it runs.
 
+        Its tags use the "analog" mode of count_ai_pulses, so a pulse with a slow
+        tail can be tagged more than once unless min_slope_adc is set (see there).
+        The waveforms are not affected. threshold_adc is required.
+
         Waveform values are the OPX's integrated signal per bin (uncalibrated).
         UNVERIFIED on hardware: time tagging and sliced integration in one
         measure, bin_ns = 4 x samples_per_chunk, and the dead time per block.
         """
         self._check_result_label(label)
+        _require_threshold(threshold_adc)
         num_blocks = _integer(num_blocks, "num_blocks")
         block_ns, bin_ns = _duration_ns(block_ns), _integer(bin_ns, "bin_ns", minimum=4)
         max_tags = _integer(max_tags, "max_tags")
@@ -1824,7 +1867,7 @@ class Driver:
             raise ValueError("Limits: 2**31 - 2 blocks, 1024 tags per block")
         element, _, output = self._new_ai_element(
             ai_channel, block_ns, fem_slot, controller, time_of_flight,
-            threshold_adc, polarity,
+            threshold_adc, polarity, min_slope_adc,
         )
         weights = element + "_box"
         self.config.setdefault("integration_weights", {})[weights] = {
@@ -2054,11 +2097,12 @@ class Driver:
                 index = qua.declare(int)
                 counts = qua.declare(int)
                 tags = qua.declare(int, size=spec["max_tags"])
+                tagging = getattr(qua.time_tagging, spec["mode"])
                 stream, starts = qua.declare_stream(), qua.declare_stream()
                 with qua.for_(index, 0, index < spec["num_windows"], index + 1):
                     qua.measure(
                         "readout", element,
-                        qua.time_tagging.analog(tags, spec["window_ns"], counts, output),
+                        tagging(tags, spec["window_ns"], counts, output),
                         timestamp_stream=starts,
                     )
                     qua.save(counts, stream)

@@ -56,6 +56,7 @@ mw_input_ports = (1, 2)
 mw_coupled_output_input_pairs = ((1, 1), (8, 2))
 mw_input_gain_db_range = (0, 32)  # integer dB (MW-FEM spec sheet, QOP 3.8)
 min_time_of_flight_ns = 28  # QOP 3.8 refuses less; must also be a multiple of 4 ns
+tagging_time_of_flight_ns = 40  # default for time tagging, where QM's docs ask for at least 36 ns
 # QM's docs do not state the largest allowed MW intermediate frequency. This is a
 # conservative driver cap, not a documented hardware number.
 mw_max_abs_if_hz = 400e6

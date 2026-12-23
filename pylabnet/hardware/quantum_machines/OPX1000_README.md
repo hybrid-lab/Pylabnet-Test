@@ -82,7 +82,7 @@ reports `clock_rate_hz` for such a loop.
 
 ## SNSPD counting (slot 4)
 
-`count_ai_pulses(ai_channel, num_windows, window_ns=1e6, threshold_adc=-500, polarity="Below", max_tags=1024)`
+`count_ai_pulses(ai_channel, num_windows, window_ns=1e6, threshold_adc=<required>, polarity="Below", max_tags=1024, mode="high_res", min_slope_adc=None)`
 counts threshold crossings in back-to-back windows on the OPX, for up to
 2**31 - 1 windows (about 24 days at 1 ms).
 
@@ -97,7 +97,30 @@ polarity from a `get_ai_voltage` trace with light on. Time tagging of individual
 photons is planned as a separate script.
 
 `capture_ai_pulses` + `get_capture_update` keep the waveform around each pulse
-(`scripts/test_scripts/opx1000_lf_pulse_capture.py`).
+(`scripts/test_scripts/opx1000_lf_pulse_capture.py`). Its tags use the "analog" mode
+below; set `min_slope_adc` if the pulses have slow tails.
+
+### Why it counts this way (measured 2026-12-22, slot 4, fake pulses)
+
+Fake SNSPD pulses (2 ns rise, slow decay, about 43 mV) from an LF output through
+20 dB into input 1. Data: `2026/12/22/opx1000_hw5b_tagging_15_59_11`.
+
+- **`mode="high_res"` is the default.** The "analog" mode, used before, counted one pulse
+  with a 30 ns decay 1.6 to 2.9 times: noise on the slow tail crosses the threshold
+  again. high_res gave exactly 1. Its cost is about 110 ns of blindness after each
+  count, so it misses about 1% of random photons at 1e5 counts/s and 10% at 1e6.
+- **high_res limit:** the tail must be back past the threshold within about 110 ns. With a
+  threshold at 1/8 of the height, decays of 60 ns and more were counted twice; at
+  half height, decays up to 90 ns were counted once.
+- **`mode="analog"` with `min_slope_adc`** also counts such a pulse once and still separates
+  pulses 4 ns apart. Use it for very high rates. The value depends on the pulse height:
+  20-30 worked for 166 codes; at 1/4 of that height the same setting missed nearly all.
+- **`threshold_adc` has no default.** The old one (-500) counted none of these pulses.
+  Inputs are inverted, so a positive pulse needs a negative threshold and "Below".
+- **Codes to volts:** linear to 1.4 codes. About 3520 codes/V if the attenuator was exactly
+  20 dB (nominal 4096); not yet checked against a scope, so not used in the code.
+- **Dead time between windows:** 184 ns (high_res) or 172 ns (analog), 0.02% at 1 ms windows.
+- **Not tested:** a real SNSPD, with its amplifier noise and undershoot.
 
 ## MW-FEM (slots 1 and 2)
 
@@ -163,10 +186,9 @@ They make no connection. Programs are built with qm-qua locally.
 
 ## Not yet checked on hardware
 
-- Every function added on 2026-12-22: the merged clock path, per-iteration
-  durations and waits, I/Q pairs, and streaming counts.
+- From the functions added on 2026-12-22: per-iteration durations and waits, and I/Q
+  pairs. (The clock path and streaming counts were checked that day.)
 - The MW-FEM demodulation amplitude units (the X-band toolkit assumes 4096 / length_ns).
-- The time-tagging gap per window, and the tag and timestamp units.
 - Time tagging and sliced integration in one `measure` (used by `capture_ai_pulses`).
 
 References: [FEMs](https://docs.quantum-machines.co/latest/docs/Guides/opx1000_fems/),
