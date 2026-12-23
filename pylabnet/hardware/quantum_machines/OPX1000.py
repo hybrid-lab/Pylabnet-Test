@@ -192,6 +192,37 @@ CAPTURE_STREAMS = ("ts", "block", "counts", "tags", "bins")
 
 # count_ai_pulses modes: the names of qua.time_tagging's functions.
 _TAGGING_MODES = ("high_res", "analog")
+# Arrival times (save_times=True). Unit of each mode's tags in ps, and the longest window:
+# high_res tags are 32-bit ps, so they repeat every 2**32 ps = 4.29 ms.
+_TAG_UNIT_PS = {"high_res": 1, "analog": 500}
+_MAX_TIMED_WINDOW_NS = 4000000
+# The OPX counts a photon in about the last 100 ns of a window but does not write its time,
+# so its array entry would still hold a time from an earlier window (seen on hardware,
+# 2026-12-22). Entries are set to this before use; no real tag of a 4 ms window equals it.
+_NO_TIME = -1
+
+
+def _tags_saved(counts, spec):
+    """How many arrival times each window saved (at most max_tags)."""
+    import numpy as np
+    return np.minimum(np.maximum(counts, 0), spec["max_tags"])
+
+
+def _arrival_fields(tags, counts, start_ns, first_window, spec):
+    """Result fields for the arrival times of consecutive windows. tags: raw, in order;
+    counts, start_ns: one per window; first_window: index of the first one in the run."""
+    import numpy as np
+    window = np.repeat(np.arange(counts.size), _tags_saved(counts, spec))
+    timed = tags != _NO_TIME
+    window, times = window[timed], tags[timed].astype(np.int64) * _TAG_UNIT_PS[spec["mode"]]
+    if spec["mode"] == "high_res":
+        times = np.where(times < 0, times + 2**32, times)  # past 2.147 ms the OPX's int wraps
+    return {
+        "arrival_window": (window + first_window).tolist(),
+        "arrival_ps": times.tolist(),
+        "arrival_run_ps": (start_ns.astype(np.int64)[window] * 1000 + times).tolist(),
+        "arrivals_without_time": int(tags.size - times.size),
+    }
 
 
 def _require_threshold(threshold_adc):
@@ -269,6 +300,7 @@ class _CountReader(_StreamReader):
         self._overlap = False
         self._total = 0
         self._saturated = 0
+        self._tags_read = 0     # arrival times fetched so far (save_times)
 
     def _available(self):
         """Windows whose count and start time have both arrived."""
@@ -283,6 +315,17 @@ class _CountReader(_StreamReader):
         counts, starts = (
             _fetch_range(self.job, name, self._read, stop, "count").astype(np.int64)
             for name in (self.label, self.label + "__starts"))
+        first, tags = self._read, None
+        if self.spec.get("save_times"):
+            # Take only windows whose arrival times have all arrived too.
+            name = self.label + "__tags"
+            ends = self._tags_read + np.cumsum(_tags_saved(counts, self.spec))
+            here = int(_result_handle(self.job, name, "count").count_so_far())
+            ready = int(np.searchsorted(ends, here, side="right"))
+            counts, starts, stop = counts[:ready], starts[:ready], first + ready
+            end = int(ends[ready - 1]) if ready else self._tags_read
+            tags = _fetch_range(self.job, name, self._tags_read, end, "count")
+            self._tags_read = end
         self._read = stop
         window = self.spec["window_ns"]
         if starts.size:
@@ -299,9 +342,12 @@ class _CountReader(_StreamReader):
         self._saturated += int(saturated.sum())
         live_s = self._read * window * 1e-9
         valid = not self._saturated and not self._overlap
+        start_ns = (starts - (self._t0 or 0)) * 4
+        arrivals = {} if tags is None else _arrival_fields(tags, counts, start_ns, first, self.spec)
         return {
+            **arrivals,
             "counts": counts.tolist(),
-            "window_start_ns": ((starts - (self._t0 or 0)) * 4).tolist(),
+            "window_start_ns": start_ns.tolist(),
             "saturated": saturated.tolist(),
             "windows_read": self._read, "windows_requested": self.spec["num_windows"],
             "window_ns": window, "total_counts": self._total, "live_time_s": live_s,
@@ -458,7 +504,7 @@ class _CaptureReader(_StreamReader):
         return update
 
 
-def _count_summary(counts, starts, spec):
+def _count_summary(counts, starts, spec, tags=None):
     """get_results() fields of a finished count_ai_pulses() run: counts and window
     start times (QUA clock cycles) of every window. Rates use gate live time, not
     host wall time; saturated or overlapping windows give None rates."""
@@ -475,7 +521,13 @@ def _count_summary(counts, starts, spec):
     invalid = bool(np.any(saturated))
     overlap = bool(np.any(gaps < 0))
     live_s = expected * window * 1e-9
+    arrivals = {}
+    if spec.get("save_times"):
+        if tags is None or tags.size != int(_tags_saved(counts, spec).sum()):
+            raise RuntimeError("Missing arrival times")
+        arrivals = _arrival_fields(tags, counts, start_ns, 0, spec)
     return dict(
+        arrivals,
         counts=counts.tolist(), window_start_ns=start_ns.tolist(),
         saturated=saturated.tolist(), total_counts=int(counts.sum()),
         requested_live_time_s=live_s,
@@ -607,6 +659,7 @@ class Driver:
         self.elem_counters.clear()
         self.elems = []
         self.stack = []
+        self._input_gains = {}  # (controller, slot, input) -> gain_db of this stack
         self._result_specs = {}  # label -> what a measurement in the stack records
         self._loops = {}  # label -> {"count", "average"} of this stack's loops
         self._for_vars = {}  # for_() variable name -> int or "fixed"
@@ -1708,7 +1761,7 @@ class Driver:
     # LF-FEM inputs: raw ADC traces, pulse counting (SNSPD) and pulse capture.
     # ------------------------------------------------------------------
     def _new_ai_element(self, ai_channel, length, fem_slot, controller, time_of_flight,
-                        threshold_adc=None, polarity="Below", min_slope_adc=None):
+                        threshold_adc=None, polarity="Below", min_slope_adc=None, gain_db=None):
         """Create an input-only measurement element: no AO or digital port.
         min_slope_adc: see count_ai_pulses. Return (name, input port, its output
         name in the element)."""
@@ -1735,6 +1788,7 @@ class Driver:
                 if not 1 <= min_slope_adc <= 2047:
                     raise ValueError("min_slope_adc must be 1..2047 ADC codes per 0.5 ns, or None")
 
+        self._set_input_gain(controller, slot, channel, fem["analog_inputs"][channel], gain_db)
         marker = self._always_on_marker(_ADC_GATE)
         name = self._new_name(("ai", controller, slot, channel),
                               "ai_{}_fem{}_ch{}".format(controller, slot, channel))
@@ -1760,24 +1814,50 @@ class Driver:
         self.elems.append(name)
         return name, channel, output
 
+    def _set_input_gain(self, controller, slot, channel, port_config, gain_db):
+        """Set one LF input's gain for this stack. It holds for the whole run, so two
+        measurements of one input can't ask for different gains. None: keep it."""
+        port = (controller, slot, channel)
+        if gain_db is None:
+            gain_db = self._input_gains.get(port, port_config.get("gain_db", 0))
+        low, high = opx_cfg.lf_input_gain_db_range
+        gain_db = _integer(gain_db, "gain_db", minimum=low)
+        if gain_db > high:
+            raise ValueError("gain_db must be {}..{} dB".format(low, high))
+        if self._input_gains.get(port, gain_db) != gain_db:
+            raise ValueError("Slot {} input {} is already used at {} dB in this run; use one "
+                             "gain_db per input".format(slot, channel, self._input_gains[port]))
+        self._input_gains[port] = port_config["gain_db"] = gain_db
+
+    def _input_gain(self, element):
+        """The gain (dB) of the input that `element` measures."""
+        (port,) = self.config["elements"][element]["outputs"].values()
+        return self._input_gains[port]
+
     def get_ai_voltage(
         self, ai_channel, length=10000, *, fem_slot=opx_cfg.default_fem_slot,
         controller=opx_cfg.default_controller, time_of_flight=28, label="raw_adc",
+        gain_db=None,
     ):
         """Queue a short raw ADC capture (16..16000 ns, 4 ns increments).
 
         Results are ADC codes, not calibrated connector volts. No AO waveform
         or physical digital output is configured by this operation.
+        gain_db: input gain for this run, -3..29 dB; None keeps the config's (0 dB). See
+          count_ai_pulses.
+        Choose a threshold at the gain it will be used with: the pulses scale with the
+        gain and the baseline moves too (10 codes at 0 dB, 122 at 20 dB on slot 4).
         """
         self._check_result_label(label)
         length = _duration_ns(length)
         if length > 16000:
             raise ValueError("Raw trace capture is limited to 16000 ns in this interface")
         element, channel, _ = self._new_ai_element(
-            ai_channel, length, fem_slot, controller, time_of_flight
+            ai_channel, length, fem_slot, controller, time_of_flight, gain_db=gain_db
         )
         self._result_specs[label] = {
             "kind": "adc", "length_ns": length, "sample_rate_hz": 1e9,
+            "gain_db": self._input_gain(element),
         }
         self.stack.append(("measure_adc", element, channel, label))
         return element
@@ -1785,7 +1865,7 @@ class Driver:
     def count_ai_pulses(
         self, ai_channel, num_windows, window_ns=1000000, threshold_adc=None,
         polarity="Below", max_tags=1024, *, mode="high_res", min_slope_adc=None,
-        fem_slot=opx_cfg.SNSPD_SLOT, controller=opx_cfg.default_controller,
+        gain_db=None, save_times=False, fem_slot=opx_cfg.SNSPD_SLOT, controller=opx_cfg.default_controller,
         time_of_flight=opx_cfg.tagging_time_of_flight_ns, label="counts",
     ):
         """Queue repeated hardware threshold-counting gates on an LF input.
@@ -1803,6 +1883,20 @@ class Driver:
         threshold_adc: required. The LF input is inverted (a positive pulse gives
           negative codes), so choose it from a get_ai_voltage trace.
 
+        gain_db: input gain for this run, -3..29 dB; None keeps the config's (0 dB). A
+          preamp before the ADC: at 20 dB the input takes pulses up to about 50 mV instead
+          of 500 mV, and times them much better (43 mV pulse: 4 ps rms, 30 ps at 0 dB).
+          Measure the threshold again at the new gain. Never exceed 0.5 V at the connector.
+        save_times: also return when each photon arrived, for windows up to 4 ms. The
+          results then have three lists with one entry per photon:
+            arrival_ps: time since the start of its window (plus a constant delay)
+            arrival_window: which window it was in (0 = first of the run)
+            arrival_run_ps: time since the start of the first window
+          high_res mode resolves a few ps, analog mode has 0.5 ns steps. A window's photons
+          beyond max_tags are not saved. A photon in about the last 100 ns of a window is
+          counted but gets no time; arrivals_without_time says how many. Saving takes time after each window, which
+          lengthens the measured gap between windows.
+
         Nominal live time is num_windows * window_ns, excluding gaps. Counts
         and start timestamps are saved per gate. Full tag arrays are flagged:
         such results cannot establish an accurate count rate/live time.
@@ -1819,21 +1913,25 @@ class Driver:
         max_tags = _integer(max_tags, "max_tags")
         if num_windows > _QUA_INT_MAX or window_ns > 1000000000 or max_tags > 65536:
             raise ValueError("Limits: 2**31 - 1 windows, 1 second/gate, 65536 tags/gate")
+        if save_times and window_ns > _MAX_TIMED_WINDOW_NS:
+            raise ValueError("save_times needs window_ns of 4000000 (4 ms) or less")
         element, _, output = self._new_ai_element(
             ai_channel, window_ns, fem_slot, controller, time_of_flight,
-            threshold_adc, polarity, min_slope_adc,
+            threshold_adc, polarity, min_slope_adc, gain_db,
         )
         self._result_specs[label] = {
             "kind": "counts", "num_windows": num_windows, "window_ns": window_ns,
             "max_tags": max_tags, "threshold_adc": int(threshold_adc),
             "polarity": polarity, "mode": mode, "min_slope_adc": min_slope_adc,
+            "gain_db": self._input_gain(element), "save_times": bool(save_times),
         }
         self.stack.append(("count_adc", element, output, label))
         return element
 
     def capture_ai_pulses(
         self, ai_channel, num_blocks, threshold_adc=None, polarity="Below", *,
-        block_ns=16000, bin_ns=4, max_tags=64, min_slope_adc=None, fem_slot=opx_cfg.SNSPD_SLOT,
+        block_ns=16000, bin_ns=4, max_tags=64, min_slope_adc=None, gain_db=None,
+        fem_slot=opx_cfg.SNSPD_SLOT,
         controller=opx_cfg.default_controller,
         time_of_flight=opx_cfg.tagging_time_of_flight_ns, label="capture",
     ):
@@ -1849,6 +1947,8 @@ class Driver:
         Its tags use the "analog" mode of count_ai_pulses, so a pulse with a slow
         tail can be tagged more than once unless min_slope_adc is set (see there).
         The waveforms are not affected. threshold_adc is required.
+        gain_db: input gain for this run, -3..29 dB; None keeps the config's (0 dB). See
+          count_ai_pulses.
 
         Waveform values are the OPX's integrated signal per bin (uncalibrated).
         UNVERIFIED on hardware: time tagging and sliced integration in one
@@ -1867,7 +1967,7 @@ class Driver:
             raise ValueError("Limits: 2**31 - 2 blocks, 1024 tags per block")
         element, _, output = self._new_ai_element(
             ai_channel, block_ns, fem_slot, controller, time_of_flight,
-            threshold_adc, polarity, min_slope_adc,
+            threshold_adc, polarity, min_slope_adc, gain_db,
         )
         weights = element + "_box"
         self.config.setdefault("integration_weights", {})[weights] = {
@@ -1879,6 +1979,7 @@ class Driver:
             "kind": "capture", "num_blocks": 2 * pairs, "block_ns": block_ns,
             "bin_ns": bin_ns, "num_bins": block_ns // bin_ns, "max_tags": max_tags,
             "threshold_adc": int(threshold_adc), "polarity": polarity,
+            "gain_db": self._input_gain(element),
         }
         self.stack.append(("capture_adc", element, output, label))
         return element
@@ -1981,7 +2082,11 @@ class Driver:
                 reader.stash()
                 item["note"] = "use get_capture_update() for capture results"
             else:  # counts
-                item.update(_count_summary(values(label), values(label + "__starts"), spec))
+                counts, tags = values(label), None
+                if spec.get("save_times"):  # a run without photons has nothing to fetch
+                    tags = (values(label + "__tags") if _tags_saved(counts, spec).any()
+                            else counts[:0])
+                item.update(_count_summary(counts, values(label + "__starts"), spec, tags))
             results[label] = item
         return results
 
@@ -2099,6 +2204,10 @@ class Driver:
                 tags = qua.declare(int, size=spec["max_tags"])
                 tagging = getattr(qua.time_tagging, spec["mode"])
                 stream, starts = qua.declare_stream(), qua.declare_stream()
+                if spec["save_times"]:
+                    j, times = qua.declare(int), qua.declare_stream()
+                    with qua.for_(j, 0, j < spec["max_tags"], j + 1):
+                        qua.assign(tags[j], _NO_TIME)
                 with qua.for_(index, 0, index < spec["num_windows"], index + 1):
                     qua.measure(
                         "readout", element,
@@ -2106,7 +2215,13 @@ class Driver:
                         timestamp_stream=starts,
                     )
                     qua.save(counts, stream)
+                    if spec["save_times"]:
+                        with qua.for_(j, 0, (j < counts) & (j < spec["max_tags"]), j + 1):
+                            qua.save(tags[j], times)
+                            qua.assign(tags[j], _NO_TIME)
                 self._qua_streams[label] = (stream, 0)
+                if spec["save_times"]:
+                    self._qua_streams[label + "__tags"] = (times, 0)
                 self._qua_streams[label + "__starts"] = (starts, 0)
             elif op[0] == "capture_adc":
                 self._emit_capture(qua, *op[1:])

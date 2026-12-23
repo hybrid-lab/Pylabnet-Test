@@ -484,34 +484,40 @@ class Client(ClientBase):
     def get_ai_voltage(
         self, ai_channel, length=10000, *, fem_slot=defaults.default_fem_slot,
         controller=defaults.default_controller, time_of_flight=28, label="raw_adc",
+        gain_db=None,
     ):
-        """Queue an input-only raw ADC capture; length is ns (maximum 16000)."""
+        """Queue an input-only raw ADC capture; length is ns (maximum 16000). gain_db: input
+        gain, -3..29 dB; use the same one for counting."""
         return self._service.exposed_get_ai_voltage(
             ai_channel=ai_channel, length=length, fem_slot=fem_slot,
             controller=controller, time_of_flight=time_of_flight, label=label,
+            gain_db=gain_db,
         )
 
     def count_ai_pulses(
         self, ai_channel, num_windows, window_ns=1000000, threshold_adc=None,
         polarity="Below", max_tags=1024, *, mode="high_res", min_slope_adc=None,
-        fem_slot=defaults.SNSPD_SLOT, controller=defaults.default_controller,
+        gain_db=None, save_times=False, fem_slot=defaults.SNSPD_SLOT, controller=defaults.default_controller,
         time_of_flight=defaults.tagging_time_of_flight_ns, label="counts",
     ):
         """Queue hardware threshold counting (SNSPD slot by default). threshold_adc is
         required, in ADC codes. mode "high_res" counts an SNSPD pulse once; "analog"
         resolves closer pulses but recounts slow tails unless min_slope_adc is set.
+        gain_db: input gain, -3..29 dB. save_times=True also returns every photon's arrival
+        time (arrival_ps, arrival_window, arrival_run_ps).
         See Driver.count_ai_pulses. Read it while it runs with get_count_update()."""
         return self._service.exposed_count_ai_pulses(
             ai_channel=ai_channel, num_windows=num_windows, window_ns=window_ns,
             threshold_adc=threshold_adc, polarity=polarity, max_tags=max_tags,
-            mode=mode, min_slope_adc=min_slope_adc,
+            mode=mode, min_slope_adc=min_slope_adc, gain_db=gain_db, save_times=save_times,
             fem_slot=fem_slot, controller=controller, time_of_flight=time_of_flight,
             label=label,
         )
 
     def capture_ai_pulses(
         self, ai_channel, num_blocks, threshold_adc=None, polarity="Below", *,
-        block_ns=16000, bin_ns=4, max_tags=64, min_slope_adc=None, fem_slot=defaults.SNSPD_SLOT,
+        block_ns=16000, bin_ns=4, max_tags=64, min_slope_adc=None, gain_db=None,
+        fem_slot=defaults.SNSPD_SLOT,
         controller=defaults.default_controller,
         time_of_flight=defaults.tagging_time_of_flight_ns, label="capture",
     ):
@@ -522,7 +528,7 @@ class Client(ClientBase):
         return self._service.exposed_capture_ai_pulses(
             ai_channel=ai_channel, num_blocks=num_blocks, threshold_adc=threshold_adc,
             polarity=polarity, block_ns=block_ns, bin_ns=bin_ns, max_tags=max_tags,
-            min_slope_adc=min_slope_adc,
+            min_slope_adc=min_slope_adc, gain_db=gain_db,
             fem_slot=fem_slot, controller=controller, time_of_flight=time_of_flight,
             label=label,
         )

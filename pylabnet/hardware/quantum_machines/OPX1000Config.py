@@ -35,6 +35,12 @@ default_amplitude = 0.1  # V into a 50-ohm load
 input_offsets_v = {
 }
 
+# LF analog input gain: a preamp in front of the ADC. +20 dB makes the range at the connector
+# 10 times smaller (+-0.5 V at 0 dB, +-50 mV at 20 dB) and lowers the noise the ADC adds.
+# The damage limit does not change with it: 0.5 V (+4 dBm) at the connector.
+lf_input_gain_db_range = (-3, 29)  # integer dB
+default_input_gain_db = 0
+
 
 # ----------------------------------------------------------------------------------------
 # MW-FEM (slots 1 and 2): outputs, and inputs for readout (Driver.create_new_mw_readout_elem).
@@ -112,7 +118,8 @@ def make_config():
         fems[slot] = {
             "type": "LF",
             "analog_inputs": {
-                port: {"offset": input_offsets_v.get((slot, port), 0.0), "gain_db": 0,
+                port: {"offset": input_offsets_v.get((slot, port), 0.0),
+                       "gain_db": default_input_gain_db,
                        "sampling_rate": int(1e9)}
                 for port in (1, 2)
             },

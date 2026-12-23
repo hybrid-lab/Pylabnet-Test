@@ -145,6 +145,88 @@ class CountTests(unittest.TestCase):
         self.assertEqual(update["saturated"], [True, False])
         self.assertIsNone(update["count_rate_hz"])
 
+    def start_timed(self, **kwargs):
+        self.d.count_ai_pulses(1, 3, window_ns=4000000, threshold_adc=-80, save_times=True,
+                               max_tags=2, label="photons", **kwargs)
+        self.d.execute(wait=False)
+        tags = self.job.handles["photons__tags"] = GrowingHandle()
+        self.job.add([2, 0, 3], [1000, 1001100, 2001200])  # window 2: 3 counts, 2 saved
+        return tags
+
+    def test_arrival_times_stream_with_their_windows(self):
+        tags = self.start_timed()
+        tags.values = [500, 2**31 + 7 - 2**32, 40, 90]  # the second one wrapped
+        for handle in list(self.job.handles.values())[:2]:
+            handle.visible = 3
+        tags.visible = 1  # window 0's second time has not arrived: hold the window back
+        self.assertEqual(self.d.get_count_update("photons")["counts"], [])
+        tags.visible = 3
+        first = self.d.get_count_update("photons")
+        self.assertEqual(first["counts"], [2, 0])
+        self.assertEqual(first["arrival_ps"], [500, 2**31 + 7])
+        self.assertEqual(first["arrival_window"], [0, 0])
+        tags.visible, self.job.status = 4, "Done"
+        last = self.d.get_count_update("photons")
+        self.assertEqual((last["counts"], last["arrival_ps"], last["arrival_window"]), ([3], [40, 90], [2, 2]))
+        start_ps = (2001200 - 1000) * 4 * 1000
+        self.assertEqual(last["arrival_run_ps"], [start_ps + 40, start_ps + 90])
+        self.assertTrue(last["finished"])
+
+    def test_arrival_times_in_analog_mode_are_in_ps(self):
+        tags = self.start_timed(mode="analog")
+        tags.values, tags.visible = [3, 5, 7, 9], 4
+        self.job.advance(3)
+        self.assertEqual(self.d.get_count_update("photons")["arrival_ps"], [1500, 2500, 3500, 4500])
+
+    def test_summary_checks_the_arrival_times(self):
+        spec = {"num_windows": 2, "window_ns": 1000, "max_tags": 9, "mode": "high_res", "save_times": True}
+        counts, starts = np.array([1, 1]), np.array([10, 310])
+        result = OPX1000._count_summary(counts, starts, spec, np.array([5, 6]))
+        self.assertEqual(result["arrival_run_ps"], [5, 1200006])
+        self.assertEqual(OPX1000._count_summary(counts * 0, starts, spec, counts[:0])["arrival_ps"], [])
+        with self.assertRaisesRegex(RuntimeError, "arrival"):
+            OPX1000._count_summary(counts, starts, spec, np.array([5]))
+
+    def test_photons_without_a_time_are_left_out(self):
+        tags = self.start_timed()
+        tags.values, tags.visible = [500, -1, 40, 90], 4  # -1: counted, time never written
+        self.job.advance(3)
+        update = self.d.get_count_update("photons")
+        self.assertEqual((update["counts"], update["arrivals_without_time"]), ([2, 0, 3], 1))
+        self.assertEqual((update["arrival_ps"], update["arrival_window"]), ([500, 40, 90], [0, 2, 2]))
+
+    def test_no_arrival_times_unless_asked(self):
+        self.start()
+        self.assertNotIn("arrival_ps", self.d.get_count_update("photons"))
+        with self.assertRaisesRegex(ValueError, "4 ms"):
+            self.d.build_stack()
+            self.d.count_ai_pulses(1, 2, window_ns=5000000, threshold_adc=-80, save_times=True)
+
+    def test_input_gain(self):
+        gain = lambda d: d.config["controllers"]["con1"]["fems"][cfg.SNSPD_SLOT]["analog_inputs"][1]["gain_db"]
+        self.d.count_ai_pulses(1, 2, threshold_adc=-80, label="a")
+        self.assertEqual((gain(self.d), self.d._result_specs["a"]["gain_db"]), (0, 0))
+        self.d.build_stack()
+        self.d.get_ai_voltage(1, fem_slot=cfg.SNSPD_SLOT, gain_db=20, label="trace")
+        self.d.count_ai_pulses(1, 2, threshold_adc=-80, label="a")  # None keeps the 20 dB
+        self.d.capture_ai_pulses(1, 2, threshold_adc=-80, gain_db=20, label="b")
+        self.assertEqual(gain(self.d), 20)
+        self.assertEqual({s["gain_db"] for s in self.d._result_specs.values()}, {20})
+        with self.assertRaisesRegex(ValueError, "already used at 20 dB"):
+            self.d.count_ai_pulses(1, 2, threshold_adc=-80, gain_db=10, label="c")
+        self.d.count_ai_pulses(2, 2, threshold_adc=-80, gain_db=10, label="d")  # other input
+        self.d.build_stack()
+        self.assertEqual(gain(self.d), 0)  # the next run starts from the config again
+        for bad in (-4, 30, 1.5):
+            with self.assertRaises(ValueError):
+                self.d.count_ai_pulses(1, 2, threshold_adc=-80, gain_db=bad, label="e")
+
+    @unittest.skipUnless(importlib.util.find_spec("qm"), "qm-qua is not installed")
+    def test_program_with_arrival_times_builds(self):
+        self.d.count_ai_pulses(1, 2, threshold_adc=-80, gain_db=20, save_times=True, label="a")
+        self.d.build_program()
+        self.assertIn("a__tags", self.d._qua_streams)
+
     def test_unknown_label(self):
         self.start()
         with self.assertRaises(RuntimeError):

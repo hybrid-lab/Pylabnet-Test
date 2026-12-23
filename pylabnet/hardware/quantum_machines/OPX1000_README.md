@@ -78,11 +78,11 @@ reports `clock_rate_hz` for such a loop.
 
 - `set_ao_voltage` / `create_new_ao_elem`: const, gauss or arbitrary pulses. Amplified mode allows [-2.5, 2.5) V and 330 MHz; direct mode allows [-0.5, 0.5) V.
 - `pulse_train(ao_channel, pulse_count, period_ns, ...)`: a strict-timing train.
-- `get_ai_voltage(ai_channel, length<=16000)`: a raw ADC trace, in codes. Use it to choose a threshold.
+- `get_ai_voltage(ai_channel, length<=16000, gain_db=None)`: a raw ADC trace, in codes. Use it to choose a threshold.
 
 ## SNSPD counting (slot 4)
 
-`count_ai_pulses(ai_channel, num_windows, window_ns=1e6, threshold_adc=<required>, polarity="Below", max_tags=1024, mode="high_res", min_slope_adc=None)`
+`count_ai_pulses(ai_channel, num_windows, window_ns=1e6, threshold_adc=<required>, polarity="Below", max_tags=1024, mode="high_res", min_slope_adc=None, gain_db=None, save_times=False)`
 counts threshold crossings in back-to-back windows on the OPX, for up to
 2**31 - 1 windows (about 24 days at 1 ms).
 
@@ -93,8 +93,17 @@ job has finished.
 
 A window with `max_tags` or more crossings is saturated, and the rate is then
 `None`. `get_results()` gives the whole run at the end. Choose the threshold and
-polarity from a `get_ai_voltage` trace with light on. Time tagging of individual
-photons is planned as a separate script.
+polarity from a `get_ai_voltage` trace with light on, taken at the same `gain_db`.
+
+**Input gain.** `gain_db` (-3 to 29 dB, default 0) is a preamp before the ADC, set per run
+and per input. At 20 dB the input takes pulses up to about 50 mV instead of 500 mV. The
+damage limit stays 0.5 V at the connector. Results record the gain used.
+
+**Arrival times.** `save_times=True` (windows up to 4 ms) adds, one entry per photon:
+`arrival_ps` (since its window's start, plus a constant delay), `arrival_window`, and
+`arrival_run_ps` (since the first window's start). Both `get_count_update()` and
+`get_results()` return them. `arrivals_without_time` counts photons in about the last
+100 ns of a window: high_res counts them, but the OPX never writes their time.
 
 `capture_ai_pulses` + `get_capture_update` keep the waveform around each pulse
 (`scripts/test_scripts/opx1000_lf_pulse_capture.py`). Its tags use the "analog" mode
@@ -120,6 +129,12 @@ Fake SNSPD pulses (2 ns rise, slow decay, about 43 mV) from an LF output through
 - **Codes to volts:** linear to 1.4 codes. About 3520 codes/V if the attenuator was exactly
   20 dB (nominal 4096); not yet checked against a scope, so not used in the code.
 - **Dead time between windows:** 184 ns (high_res) or 172 ns (analog), 0.02% at 1 ms windows.
+- **Gain and timing:** a 43 mV pulse is timed to 30 ps rms at 0 dB and 4 ps at 20 dB. The
+  jitter is about 1.8 ns / (pulse height / noise) for a 1.8 ns rise, at every gain.
+- **Times left over from earlier windows:** before entries were cleared, a photon at the end
+  of a window got an old, valid-looking time (1 in 10,000 at 1 ms windows). Keep the
+  clearing (`_NO_TIME`). Data: `2026/12/22/opx1000_hw5i_driver_gain_times_16_38_13`.
+- **Saving times** lengthens the gap between windows by about 48 ns per photon.
 - **Not tested:** a real SNSPD, with its amplifier noise and undershoot.
 
 ## MW-FEM (slots 1 and 2)
