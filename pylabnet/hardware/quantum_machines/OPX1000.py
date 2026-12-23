@@ -2201,13 +2201,13 @@ class Driver:
                 spec = self._result_specs[label]
                 index = qua.declare(int)
                 counts = qua.declare(int)
-                tags = qua.declare(int, size=spec["max_tags"])
+                # Filled when declared: a loop here would delay the first window.
+                tags = (qua.declare(int, value=[_NO_TIME] * spec["max_tags"])
+                        if spec["save_times"] else qua.declare(int, size=spec["max_tags"]))
                 tagging = getattr(qua.time_tagging, spec["mode"])
                 stream, starts = qua.declare_stream(), qua.declare_stream()
                 if spec["save_times"]:
                     j, times = qua.declare(int), qua.declare_stream()
-                    with qua.for_(j, 0, j < spec["max_tags"], j + 1):
-                        qua.assign(tags[j], _NO_TIME)
                 with qua.for_(index, 0, index < spec["num_windows"], index + 1):
                     qua.measure(
                         "readout", element,
